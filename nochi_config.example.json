@@ -1,0 +1,16 @@
+{
+  "theme": "OLED",
+  "font": "Cascadia",
+  "opacity": 0.96,
+  "hover_open": true,
+  "all_monitors": true,
+  "pinned": false,
+  "panel_w": 560,
+  "autostart": false,
+  "auto_hide": true,
+  "anim_style": "fluid_spring",
+  "batt_poll_sec": 300,
+  "show_quota": "auto",
+  "show_agents": "auto",
+  "show_pass": true
+}

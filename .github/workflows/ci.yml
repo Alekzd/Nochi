@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+
+jobs:
+  verify:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile Python sources
+        run: python -m py_compile nochi.pyw nochi_monitors.py nochi_ui.py verify_nochi.py
+
+      - name: Enforce NON_ASCII == 0 on code and scripts
+        shell: pwsh
+        run: |
+          @'
+          import pathlib, sys
+          exts = {'.py', '.pyw', '.ps1', '.bat'}
+          skip_dirs = {'.git', '.venv', '__pycache__', 'build', 'dist', 'wheels'}
+          bad = []
+          for p in pathlib.Path('.').rglob('*'):
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if p.is_file() and p.suffix.lower() in exts:
+                  data = p.read_bytes()
+                  non_ascii = [(i, b) for i, b in enumerate(data) if b >= 128]
+                  if non_ascii:
+                      bad.append((str(p), len(non_ascii), non_ascii[0]))
+          if bad:
+              for path, cnt, first in bad:
+                  print(f'[FAIL] {path}: {cnt} non-ASCII byte(s), first at offset {first[0]} (0x{first[1]:02x})')
+              sys.exit(1)
+          print('[PASS] NON_ASCII == 0 for all .py/.pyw/.ps1/.bat files')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Parse PowerShell AST for setup_nochi.ps1
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD\setup_nochi.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors -and $errors.Count -gt 0) {
+              foreach ($err in $errors) {
+                  Write-Error $err.ToString()
+              }
+              exit 1
+          }
+          Write-Host "[PASS] setup_nochi.ps1 AST parsed with 0 errors"
+
+      - name: Validate example JSON configs
+        shell: pwsh
+        run: |
+          @'
+          import json
+          oauth = json.load(open('nochi_oauth.example.json', encoding='utf-8'))
+          assert oauth == {'client_id': '', 'client_secret': ''}, f'Invalid nochi_oauth.example.json: {oauth}'
+          cfg = json.load(open('nochi_config.example.json', encoding='utf-8'))
+          expected_keys = {
+              'theme', 'font', 'opacity', 'hover_open', 'all_monitors',
+              'pinned', 'panel_w', 'autostart', 'auto_hide', 'anim_style',
+              'batt_poll_sec', 'show_quota', 'show_agents', 'show_pass',
+          }
+          assert set(cfg.keys()) == expected_keys, f'Key mismatch: {set(cfg.keys()) ^ expected_keys}'
+          print('[PASS] Example JSON configs validated')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Scan for leaked secrets and hardcoded personal paths
+        shell: pwsh
+        run: |
+          @'
+          import pathlib, re, subprocess, sys
+          skip_dirs = {'.git', '.venv', '__pycache__', 'build', 'dist', 'wheels'}
+          text_exts = {'.py', '.pyw', '.ps1', '.bat', '.md', '.json', '.yml', '.yaml', '.txt', ''}
+          patterns = [
+              ('google_oauth_secret', re.compile('GOCSPX' + r'-[A-Za-z0-9_-]{10,}')),
+              ('google_api_key', re.compile('AIza' + r'Sy[A-Za-z0-9_-]{20,}')),
+              ('github_pat', re.compile('ghp' + r'_[A-Za-z0-9]{20,}')),
+              ('github_fine_pat', re.compile('github_pat' + r'_[A-Za-z0-9_]{20,}')),
+              ('private_key', re.compile(r'-----\x42EGIN (?:[A-Z0-9 ]+ )?\x50RIVATE KEY-----')),
+              ('personal_user_path', re.compile(r'(?i)[a-z]:\\users\\(?!(?:username|yourname|example|<[^>]+>)(?:\\|/|$|"|\x27|\s))[A-Za-z0-9._-]+')),
+          ]
+          try:
+              tracked = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()
+              candidates = [pathlib.Path(f) for f in tracked if f.strip()]
+          except Exception:
+              candidates = list(pathlib.Path('.').rglob('*'))
+          findings = []
+          for p in candidates:
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if not p.is_file() or p.suffix.lower() not in text_exts:
+                  continue
+              try:
+                  txt = p.read_text(encoding='utf-8')
+              except Exception:
+                  continue
+              for label, rx in patterns:
+                  m = rx.search(txt)
+                  if m:
+                      findings.append((str(p), label, m.group(0)))
+          if findings:
+              for path, label, sample in findings:
+                  print(f'[FAIL] {path}: matched {label} ({sample})')
+              sys.exit(1)
+          print('[PASS] No leaked secrets or personal paths detected')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
