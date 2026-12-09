@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" role="img" aria-label="Nochi: Music, battery, and PC stats in a floating top bar for Windows 10 and 11.">
+<defs>
+<pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#eaeef2"/></pattern>
+<radialGradient id="glow" cx="1080" cy="40" r="480" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#1a7f37" stop-opacity="0.07"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></radialGradient>
+<clipPath id="card"><rect x="1" y="1" width="1198" height="338" rx="14"/></clipPath>
+<clipPath id="stage"><rect x="520" y="34" width="632" height="272" rx="12"/></clipPath>
+</defs>
+
+<rect x="1" y="1" width="1198" height="338" rx="14" fill="#ffffff" stroke="#d0d7de"/>
+<g clip-path="url(#card)"><rect width="1200" height="340" fill="url(#dots)"/><rect width="1200" height="340" fill="url(#glow)"/></g>
+
+<!-- Left: clean non-tech intro -->
+<rect x="56" y="64" width="248" height="28" rx="14" fill="#f6f8fa" stroke="#d0d7de"/>
+<circle cx="74" cy="78" r="4" fill="#1a7f37"><animate attributeName="opacity" values="1;0.35;1" dur="2.2s" repeatCount="indefinite"/></circle>
+<text x="88" y="82" font-size="12" fill="#57606a">Windows 10 / 11 &#183; Free &#183; Local</text>
+
+<text x="52" y="188" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="88" font-weight="800" fill="#1f2328">nochi</text>
+<rect x="314" y="128" width="14" height="60" rx="2" fill="#1a7f37"><animate attributeName="opacity" values="1;1;0;0" keyTimes="0;0.5;0.5;1" dur="1.2s" repeatCount="indefinite"/></rect>
+
+<text x="56" y="232" font-size="18" fill="#57606a">Music, battery, and PC stats</text>
+<text x="56" y="258" font-size="18" fill="#57606a">in one floating top bar.</text>
+
+<!-- Right: simplified desktop top-bar demo -->
+<rect x="520" y="34" width="632" height="272" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+<g clip-path="url(#stage)" font-size="11" fill="#8b949e">
+
+<!-- Left Wing: Music -->
+<g opacity="0">
+<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.48;0.57;0.82;0.90;1" dur="9s" repeatCount="indefinite"/>
+<animateTransform attributeName="transform" type="translate" values="105 0;105 0;0 0;0 0;105 0;105 0" keyTimes="0;0.48;0.60;0.82;0.90;1" dur="9s" repeatCount="indefinite"/>
+<rect x="544" y="46" width="156" height="214" rx="14" fill="#0b0d10" stroke="#30363d"/>
+<text x="560" y="70" fill="#e6edf3" font-weight="700" font-size="11">Music</text>
+<rect x="560" y="86" width="42" height="42" rx="8" fill="#161b22" stroke="#30363d"/>
+<rect x="572" y="102" width="4" height="14" rx="2" fill="#3fb950"/>
+<rect x="579" y="96" width="4" height="20" rx="2" fill="#3fb950"/>
+<rect x="586" y="105" width="4" height="11" rx="2" fill="#3fb950"/>
+<text x="610" y="104" fill="#e6edf3" font-weight="600" font-size="11">Midnight</text>
+<text x="610" y="120" fill="#8b949e" font-size="10">Playing now</text>
+<rect x="560" y="148" width="124" height="4" rx="2" fill="#21262d"/>
+<rect x="560" y="148" width="18" height="4" rx="2" fill="#3fb950"><animate attributeName="width" values="18;112;18" dur="4.5s" repeatCount="indefinite"/></rect>
+<text x="560" y="166" font-size="9" fill="#8b949e">1:12</text>
+<text x="684" y="166" text-anchor="end" font-size="9" fill="#8b949e">3:40</text>
+<circle cx="622" cy="204" r="14" fill="#3fb950"/>
+<polygon points="618,198 618,210 628,204" fill="#0b0d10"/>
+<polygon points="596,204 603,199 603,209" fill="#8b949e"/>
+<polygon points="648,204 641,199 641,209" fill="#8b949e"/>
+</g>
+
+<!-- Right Wing: Quick Settings -->
+<g opacity="0">
+<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.48;0.57;0.82;0.90;1" dur="9s" repeatCount="indefinite"/>
+<animateTransform attributeName="transform" type="translate" values="-105 0;-105 0;0 0;0 0;-105 0;-105 0" keyTimes="0;0.48;0.60;0.82;0.90;1" dur="9s" repeatCount="indefinite"/>
+<rect x="972" y="46" width="156" height="214" rx="14" fill="#0b0d10" stroke="#30363d"/>
+<text x="988" y="70" fill="#e6edf3" font-weight="700" font-size="11">Settings</text>
+<text x="988" y="102" fill="#c9d1d9" font-size="10">Keep open</text>
+<rect x="1078" y="92" width="32" height="15" rx="7.5" fill="#3fb950"/><circle cx="1102" cy="99.5" r="5.5" fill="#ffffff"/>
+<text x="988" y="130" fill="#c9d1d9" font-size="10">Open on hover</text>
+<rect x="1078" y="120" width="32" height="15" rx="7.5" fill="#3fb950"/><circle cx="1102" cy="127.5" r="5.5" fill="#ffffff"/>
+<text x="988" y="158" fill="#c9d1d9" font-size="10">Start with PC</text>
+<rect x="1078" y="148" width="32" height="15" rx="7.5" fill="#21262d"/><circle cx="1086" cy="155.5" r="5.5" fill="#8b949e"/>
+<text x="988" y="192" fill="#8b949e" font-size="10">Opacity</text>
+<rect x="988" y="204" width="122" height="4" rx="2" fill="#21262d"/>
+<rect x="988" y="204" width="94" height="4" rx="2" fill="#58a6ff"/>
+<circle cx="1082" cy="206" r="5" fill="#e6edf3"/>
+<text x="988" y="236" fill="#8b949e" font-size="10">Size: Medium</text>
+</g>
+
+<!-- Center Island / Collapsed Top Pill -->
+<rect x="776" y="46" width="120" height="30" rx="15" fill="#050608" stroke="#30363d">
+<animate attributeName="x" values="776;776;708;708;708;776" keyTimes="0;0.22;0.34;0.82;0.90;1" dur="9s" repeatCount="indefinite"/>
+<animate attributeName="width" values="120;120;256;256;256;120" keyTimes="0;0.22;0.34;0.82;0.90;1" dur="9s" repeatCount="indefinite"/>
+<animate attributeName="height" values="30;30;214;214;214;30" keyTimes="0;0.22;0.34;0.82;0.90;1" dur="9s" repeatCount="indefinite"/>
+<animate attributeName="fill" values="#050608;#050608;#0b0d10;#0b0d10;#0b0d10;#050608" keyTimes="0;0.22;0.34;0.82;0.90;1" dur="9s" repeatCount="indefinite"/>
+</rect>
+
+<!-- Collapsed Pill Content -->
+<g>
+<animate attributeName="opacity" values="1;1;0;0;1" keyTimes="0;0.22;0.26;0.95;1" dur="9s" repeatCount="indefinite"/>
+<circle cx="794" cy="61" r="3.5" fill="#3fb950"/>
+<text x="805" y="65.5" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="13" font-weight="600" fill="#e6edf3">18:29</text>
+<rect x="854" y="56" width="3.5" height="10" rx="1.5" fill="#3fb950"><animate attributeName="height" values="4;13;4" dur="0.6s" repeatCount="indefinite"/><animate attributeName="y" values="64;55;64" dur="0.6s" repeatCount="indefinite"/></rect>
+<rect x="861" y="56" width="3.5" height="10" rx="1.5" fill="#3fb950"><animate attributeName="height" values="12;4;12" dur="0.8s" repeatCount="indefinite"/><animate attributeName="y" values="56;64;56" dur="0.8s" repeatCount="indefinite"/></rect>
+<rect x="868" y="56" width="3.5" height="10" rx="1.5" fill="#3fb950"><animate attributeName="height" values="6;13;6" dur="0.9s" repeatCount="indefinite"/><animate attributeName="y" values="62;55;62" dur="0.9s" repeatCount="indefinite"/></rect>
+</g>
+
+<!-- Expanded Main Island Content -->
+<g opacity="0">
+<animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.30;0.38;0.84;0.90;1" dur="9s" repeatCount="indefinite"/>
+<text x="724" y="68" font-size="10" font-weight="600">Music<animate attributeName="fill" values="#8b949e;#8b949e;#ffffff;#ffffff;#8b949e" keyTimes="0;0.5;0.6;0.82;0.9" dur="9s" repeatCount="indefinite"/></text>
+<text x="836" y="68" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="12" font-weight="700" fill="#e6edf3">18:29</text>
+<text x="948" y="68" text-anchor="end" font-size="10" font-weight="600">Settings<animate attributeName="fill" values="#8b949e;#8b949e;#ffffff;#ffffff;#8b949e" keyTimes="0;0.5;0.6;0.82;0.9" dur="9s" repeatCount="indefinite"/></text>
+<line x1="720" y1="78" x2="952" y2="78" stroke="#21262d"/>
+
+<!-- PC Stats Rings -->
+<g fill="none" stroke-width="4" stroke-linecap="round">
+<circle cx="766" cy="112" r="15" stroke="#21262d"/><circle cx="766" cy="112" r="15" stroke="#3fb950" stroke-dasharray="18 94" transform="rotate(-90 766 112)"/>
+<circle cx="836" cy="112" r="15" stroke="#21262d"/><circle cx="836" cy="112" r="15" stroke="#d29922" stroke-dasharray="62 94" transform="rotate(-90 836 112)"/>
+<circle cx="906" cy="112" r="15" stroke="#21262d"/><circle cx="906" cy="112" r="15" stroke="#58a6ff" stroke-dasharray="74 94" transform="rotate(-90 906 112)"/>
+</g>
+<g text-anchor="middle" font-size="10" fill="#c9d1d9">
+<text x="766" y="142">CPU 19%</text>
+<text x="836" y="142">RAM 66%</text>
+<text x="906" y="142">Disk 78%</text>
+</g>
+
+<!-- Battery Cards -->
+<rect x="724" y="160" width="224" height="24" rx="6" fill="#161b22"/>
+<circle cx="737" cy="172" r="3.5" fill="#3fb950"/>
+<text x="748" y="176" fill="#e6edf3" font-size="10">Earbuds</text>
+<text x="938" y="176" text-anchor="end" fill="#3fb950" font-size="10" font-weight="600">80%</text>
+
+<rect x="724" y="192" width="224" height="24" rx="6" fill="#161b22"/>
+<circle cx="737" cy="204" r="3.5" fill="#58a6ff"/>
+<text x="748" y="208" fill="#e6edf3" font-size="10">Wireless Mouse</text>
+<text x="938" y="208" text-anchor="end" fill="#58a6ff" font-size="10" font-weight="600">95%</text>
+
+<rect x="724" y="224" width="224" height="22" rx="6" fill="#161b22" stroke="#21262d"/>
+<text x="736" y="239" fill="#8b949e" font-size="10">Quick Password</text>
+<text x="938" y="239" text-anchor="end" fill="#e6edf3" font-size="10" font-weight="600">Copy</text>
+</g>
+</g>
+</svg>
