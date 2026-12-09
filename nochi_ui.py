@@ -3,8 +3,10 @@
 
 NON_ASCII = 0
 
+from collections import OrderedDict
 import ctypes
 from ctypes import wintypes
+import io
 import math
 import os
 import sys
@@ -566,6 +568,38 @@ def apply_top_flush_region(hwnd, w, h, bottom_radius=18, set_dwm=True, redraw=Tr
         pass
 
 
+def apply_island_region(hwnd, w, h, radius=14, redraw=True, left_x=0):
+    """
+    Clip window to a floating Dynamic Island region rounded on all 4 corners.
+    Windows owns the region handle after SetWindowRgn succeeds -- do NOT
+    call DeleteObject on success.  On failure, clean up ourselves.
+    """
+    if not hwnd:
+        return False
+    iw = int(w)
+    ih = int(h)
+    if iw <= 0 or ih <= 0:
+        return False
+    try:
+        r = max(0, min(int(radius), iw // 2, ih // 2))
+        r2 = r * 2
+        lx = int(left_x)
+        rgn = gdi32.CreateRoundRectRgn(
+            lx, 0,
+            int(lx + iw) + 1, ih + 1,
+            r2, r2,
+        )
+        if not rgn:
+            return False
+        result = u32.SetWindowRgn(hwnd, rgn, bool(redraw))
+        if not result:
+            gdi32.DeleteObject(rgn)
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def get_all_monitors_full():
     """Return list of dicts: {"monitor": (ml,mt,mr,mb), "work": (wl,wt,wr,wb), "is_primary": bool}."""
     mons = []
@@ -712,11 +746,19 @@ _BTN_IMG_CACHE = {}
 _DOT_CACHE   = {}
 _LED_CACHE   = {}
 _NOCHI_CACHE = {}
-_NOCHI_RGBA_CACHE = {}
+_NOCHI_RGBA_CACHE = OrderedDict()
+_NOCHI_RGBA_CACHE_MAX = 96
 _PIL_FONT_CACHE = {}
 _AGY_LOGO_CACHE = {}
 _CODEX_LOGO_CACHE = {}
 _CLAUDE_LOGO_CACHE = {}
+_ALBUM_ART_CACHE = OrderedDict()
+_ALBUM_ART_CACHE_MAX = 32
+_MEDIA_GLYPH_CACHE = OrderedDict()
+_MEDIA_GLYPH_CACHE_MAX = 128
+
+_ALBUM_ART_MAX_BYTES = 2 * 1024 * 1024
+_MEDIA_EQ_CYCLE = 24
 
 
 def get_ring_photo(pct_int, size, stroke, bg_hex, track_hex, fg_hex):
@@ -1002,21 +1044,56 @@ def _draw_rgba_led(base_img, left_x, cy, led_size, scale, core_hex, glow_strengt
     base_img.alpha_composite(layer, dest=(dx, dy))
 
 
+def _calc_media_eq_heights(phase):
+    """Return 3 smooth mini-equalizer bar heights in logical px [4..11] for phase."""
+    step = int(phase) % _MEDIA_EQ_CYCLE
+    base = (2.0 * math.pi * step) / float(_MEDIA_EQ_CYCLE)
+    angles = (
+        base - 0.30,
+        base + 1.57,
+        2.0 * base - 0.80,
+    )
+    return tuple(max(4, min(11, int(round(4.0 + 7.0 * (0.5 + 0.5 * math.sin(a)))))) for a in angles)
+
+
+def _draw_media_eq_layer(h, cy, scale, phase, col_hex):
+    """Render 3 supersampled 2px-wide equalizer bars (2px gap, 10px total width)."""
+    bar_w = 2
+    gap_w = 2
+    total_w = bar_w * 3 + gap_w * 2  # 10 logical px
+    layer = Image.new("RGBA", (total_w * scale, h * scale), (0, 0, 0, 0))
+    od = ImageDraw.Draw(layer)
+    col_rgba = (*hex_to_rgb(col_hex), 255)
+    y_bot = min(h - 3, cy + 5) * scale
+    rad = max(1, (bar_w * scale) // 2)
+    heights = _calc_media_eq_heights(phase)
+    for idx, bh in enumerate(heights):
+        bx0 = idx * (bar_w + gap_w) * scale
+        bx1 = bx0 + bar_w * scale - 1
+        by0 = max(2 * scale, y_bot - bh * scale)
+        od.rounded_rectangle((bx0, by0, bx1, y_bot), radius=rad, fill=col_rgba)
+    return layer.resize((total_w, h), Image.Resampling.BICUBIC), total_w
+
+
 def render_nochi_bar_rgba(
     w, h, bottom_r, fill_hex, border_hex, hovered,
     mono_font, ui_font,
     hw_col, hw_glow, left_text, left_col,
     now_str, text_col,
     leds_right, badge_text=None, badge_col=None,
+    media_playing=False, media_phase=0, media_col=None,
 ):
     """
-    Render the entire resting Nochi bar face as a 4x supersampled PIL RGBA image
-    using BICUBIC downsampling (no LANCZOS alpha overshoot).
-    Outside the rounded bottom corners alpha is strictly 0.
+    Render the entire resting Dynamic Island capsule pill as a 4x supersampled
+    PIL RGBA image using BICUBIC downsampling (no LANCZOS alpha overshoot).
+    Outside all 4 rounded capsule corners alpha is strictly 0.
     """
     w = int(w)
     h = int(h)
     hov = bool(hovered)
+    mp = bool(media_playing)
+    mp_step = (int(media_phase) % _MEDIA_EQ_CYCLE) if mp else 0
+    mp_col = (media_col or "#4ade80") if mp else ""
     leds_key = tuple((int(lx), col, round(float(gl), 2)) for lx, col, gl in leds_right)
     key = (
         w, h, int(bottom_r), fill_hex, border_hex, hov,
@@ -1024,9 +1101,11 @@ def render_nochi_bar_rgba(
         hw_col, round(float(hw_glow), 2), left_text, left_col,
         now_str, text_col,
         leds_key, badge_text or "", badge_col or "",
+        mp, mp_step, mp_col,
     )
     cached = _NOCHI_RGBA_CACHE.get(key)
     if cached is not None:
+        _NOCHI_RGBA_CACHE.move_to_end(key)
         return cached
 
     scale = 4
@@ -1043,10 +1122,13 @@ def render_nochi_bar_rgba(
     img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
+    pill_r = min(sh // 2, max(sr, sh // 2))
+    if sw < sh:
+        pill_r = min(pill_r, sw // 2)
     bw = scale
     draw.rounded_rectangle(
-        (0, -sr, sw - 1, sh - 1),
-        radius=sr,
+        (0, 0, sw - 1, sh - 1),
+        radius=pill_r,
         fill=(*fill_rgb, 255),
         outline=(*border_rgb, 255),
         width=bw,
@@ -1054,21 +1136,18 @@ def render_nochi_bar_rgba(
 
     if hov:
         hi_rgb = tuple(min(255, c + 20) for c in fill_rgb)
-        draw.line([(sr, sh - bw * 2), (sw - sr, sh - bw * 2)], fill=(*hi_rgb, 255), width=max(1, scale // 2))
-
-    # Camera lens dot near top-center bezel
-    cam_r = max(2, int(2.5 * scale))
-    cx = sw // 2
-    cy_cam = max(cam_r + scale, int(4.0 * scale))
-    lens_ring = tuple(min(255, c + 24) for c in fill_rgb) + (255,)
-    lens_core = (min(255, fill_rgb[0] + 8), min(255, fill_rgb[1] + 10), min(255, fill_rgb[2] + 16), 255)
-    draw.ellipse(
-        (cx - cam_r, cy_cam - cam_r, cx + cam_r, cy_cam + cam_r),
-        fill=lens_core, outline=lens_ring, width=max(1, scale // 2),
-    )
+        inner_pad = bw
+        inner_r = max(1, pill_r - inner_pad)
+        draw.rounded_rectangle(
+            (inner_pad, inner_pad, sw - 1 - inner_pad, sh - 1 - inner_pad),
+            radius=inner_r,
+            fill=None,
+            outline=(*hi_rgb, 255),
+            width=max(1, scale // 2),
+        )
 
     led_size = 10
-    cy = h // 2 + 2
+    cy = h // 2
     led_x = 14
 
     # Pass 1: 4x supersampled LEDs, then BICUBIC downscale for smooth curves
@@ -1092,16 +1171,28 @@ def render_nochi_bar_rgba(
         draw_1x, w // 2, cy,
         now_str, f_clock, (*hex_to_rgb(text_col), 255), align="center",
     )
+    rled_x = w - 14 - led_size
+    right_bound = min((int(lx) for lx, _, _ in leds_right), default=rled_x)
     if badge_text and badge_col:
-        rled_x = w - 14 - led_size
         _draw_centered_text(
             draw_1x, rled_x - 4, cy,
             badge_text, f_badge, (*hex_to_rgb(badge_col), 255), align="right",
         )
+        bl, _bt, br_x, _bb = draw_1x.textbbox((0, 0), badge_text, font=f_badge)
+        badge_left = int(round((rled_x - 4) - (br_x - bl)))
+        right_bound = min(right_bound, badge_left)
 
-    if len(_NOCHI_RGBA_CACHE) > 64:
-        _NOCHI_RGBA_CACHE.clear()
+    if mp:
+        cl, _ct, cr, _cb = draw_1x.textbbox((0, 0), now_str, font=f_clock)
+        clock_right = int(round((w // 2) + (cr - cl) / 2.0))
+        eq_x = clock_right + 7
+        eq_img, eq_w = _draw_media_eq_layer(h, cy, scale, mp_step, mp_col)
+        if eq_x + eq_w + 6 <= right_bound:
+            out.alpha_composite(eq_img, dest=(eq_x, 0))
+
     _NOCHI_RGBA_CACHE[key] = out
+    while len(_NOCHI_RGBA_CACHE) > _NOCHI_RGBA_CACHE_MAX:
+        _NOCHI_RGBA_CACHE.popitem(last=False)
     return out
 
 
@@ -1333,15 +1424,304 @@ def get_claude_logo_photo(size=14, bg_hex="#0c0c10", fg_hex="#d97757"):
     return ph
 
 
+def _render_album_placeholder_rgba(size, inner_bg, border_hex):
+    """Render a 4x-supersampled minimalist vinyl disc placeholder on inner_bg."""
+    scale = 4
+    ss = size * scale
+    in_rgb = hex_to_rgb(inner_bg)
+    bd_rgb = hex_to_rgb(border_hex) if border_hex else tuple(min(255, c + 38) for c in in_rgb)
+
+    disc_fill = tuple(int(in_rgb[i] * 0.55 + bd_rgb[i] * 0.45) for i in range(3))
+    disc_rim = tuple(min(255, bd_rgb[i] + 34) for i in range(3))
+    groove_col = tuple(min(255, int(disc_fill[i] + 20)) for i in range(3))
+    label_col = tuple(min(255, bd_rgb[i] + 58) for i in range(3))
+
+    img = Image.new("RGBA", (ss, ss), (*in_rgb, 255))
+    draw = ImageDraw.Draw(img)
+    cx = (ss - 1) * 0.5
+    cy = (ss - 1) * 0.5
+
+    r_outer = ss * 0.35
+    r_groove = ss * 0.24
+    r_label = ss * 0.125
+    r_hole = ss * 0.044
+    rim_w = max(2, int(round(scale * 0.9)))
+    groove_w = max(1, int(round(scale * 0.55)))
+
+    draw.ellipse(
+        (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
+        fill=(*disc_fill, 255),
+        outline=(*disc_rim, 255),
+        width=rim_w,
+    )
+    draw.ellipse(
+        (cx - r_groove, cy - r_groove, cx + r_groove, cy + r_groove),
+        outline=(*groove_col, 255),
+        width=groove_w,
+    )
+    draw.ellipse(
+        (cx - r_label, cy - r_label, cx + r_label, cy + r_label),
+        fill=(*label_col, 255),
+    )
+    draw.ellipse(
+        (cx - r_hole, cy - r_hole, cx + r_hole, cy + r_hole),
+        fill=(*in_rgb, 255),
+    )
+    return img.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def get_album_art_photo(
+    thumb_bytes,
+    cache_key,
+    size=56,
+    radius=10,
+    parent_bg="#0c0c10",
+    inner_bg="#131319",
+    border_hex="#262632",
+):
+    """
+    Return a cached ImageTk.PhotoImage (size x size) of album art composited onto
+    parent_bg with 4x-supersampled rounded corners and a 1px border in border_hex.
+    Falls back to a minimalist geometric vinyl placeholder on None or invalid bytes.
+    """
+    size = max(1, int(size))
+    rad = max(0, min(int(radius), size // 2))
+    has_bytes = (
+        thumb_bytes is not None
+        and isinstance(thumb_bytes, (bytes, bytearray, memoryview))
+        and 0 < len(thumb_bytes) <= _ALBUM_ART_MAX_BYTES
+    )
+    ck = cache_key or "__empty__"
+    key = (ck, has_bytes, size, rad, parent_bg, inner_bg, border_hex or "")
+    cached = _ALBUM_ART_CACHE.get(key)
+    if cached is not None:
+        _ALBUM_ART_CACHE.move_to_end(key)
+        return cached
+
+    art_rgba = None
+    if has_bytes:
+        try:
+            with Image.open(io.BytesIO(thumb_bytes)) as raw_im:
+                src = raw_im.convert("RGBA")
+            iw, ih = src.size
+            if iw > 0 and ih > 0:
+                side = min(iw, ih)
+                left = (iw - side) // 2
+                top = (ih - side) // 2
+                sq = src.crop((left, top, left + side, top + side))
+                art_resized = sq.resize((size, size), Image.Resampling.LANCZOS)
+                inner_layer = Image.new("RGBA", (size, size), (*hex_to_rgb(inner_bg), 255))
+                art_rgba = Image.alpha_composite(inner_layer, art_resized)
+        except Exception:
+            art_rgba = None
+
+    if art_rgba is None:
+        art_rgba = _render_album_placeholder_rgba(size, inner_bg, border_hex)
+
+    scale = 4
+    ss = size * scale
+    if rad > 0:
+        mask_4x = Image.new("L", (ss, ss), 0)
+        ImageDraw.Draw(mask_4x).rounded_rectangle(
+            (0, 0, ss - 1, ss - 1),
+            radius=rad * scale,
+            fill=255,
+        )
+        mask_1x = mask_4x.resize((size, size), Image.Resampling.LANCZOS)
+        art_masked = art_rgba.copy()
+        art_masked.putalpha(mask_1x)
+        parent_layer = Image.new("RGBA", (size, size), (*hex_to_rgb(parent_bg), 255))
+        comp = Image.alpha_composite(parent_layer, art_masked)
+    else:
+        comp = art_rgba
+
+    if border_hex:
+        bd_4x = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+        bd_draw = ImageDraw.Draw(bd_4x)
+        bd_rgba = (*hex_to_rgb(border_hex), 255)
+        if rad > 0:
+            bd_draw.rounded_rectangle(
+                (0, 0, ss - 1, ss - 1),
+                radius=rad * scale,
+                fill=None,
+                outline=bd_rgba,
+                width=scale,
+            )
+        else:
+            bd_draw.rectangle(
+                (0, 0, ss - 1, ss - 1),
+                fill=None,
+                outline=bd_rgba,
+                width=scale,
+            )
+        bd_1x = bd_4x.resize((size, size), Image.Resampling.BICUBIC)
+        comp = Image.alpha_composite(comp, bd_1x)
+
+    ph = ImageTk.PhotoImage(comp.convert("RGB"))
+    _ALBUM_ART_CACHE[key] = ph
+    while len(_ALBUM_ART_CACHE) > _ALBUM_ART_CACHE_MAX:
+        _ALBUM_ART_CACHE.popitem(last=False)
+    return ph
+
+
+def _draw_arc_with_caps(draw, cx, cy, radius, start_deg, end_deg, stroke, fill_rgba):
+    """Draw a smooth circular arc with rounded end-caps on a 4x RGBA canvas."""
+    draw.arc(
+        (cx - radius, cy - radius, cx + radius, cy + radius),
+        start=start_deg,
+        end=end_deg,
+        fill=fill_rgba,
+        width=stroke,
+    )
+    cap_r = max(1.0, stroke * 0.48)
+    mid_r = max(0.0, radius - stroke * 0.5)
+    for deg in (start_deg, end_deg):
+        rad = math.radians(deg)
+        ex = cx + mid_r * math.cos(rad)
+        ey = cy + mid_r * math.sin(rad)
+        draw.ellipse((ex - cap_r, ey - cap_r, ex + cap_r, ey + cap_r), fill=fill_rgba)
+
+
+def get_media_glyph_photo(kind, size, fg_hex, bg_hex):
+    """
+    Render cached, 4x-supersampled pure-vector multimedia glyphs onto bg_hex.
+    Supported kinds: prev, next, play, pause, vol, mute, media.
+    """
+    k = str(kind or "media").strip().lower()
+    size = max(1, int(size))
+    key = (k, size, fg_hex, bg_hex)
+    cached = _MEDIA_GLYPH_CACHE.get(key)
+    if cached is not None:
+        _MEDIA_GLYPH_CACHE.move_to_end(key)
+        return cached
+
+    scale = 4
+    ss = size * scale
+    s = float(ss)
+    fg_rgba = (*hex_to_rgb(fg_hex), 255)
+    layer = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+
+    if k == "prev":
+        rad = max(1, int(round(0.04 * s)))
+        draw.rounded_rectangle(
+            (0.16 * s, 0.20 * s, 0.29 * s, 0.80 * s),
+            radius=rad,
+            fill=fg_rgba,
+        )
+        draw.polygon(
+            [
+                (0.32 * s, 0.50 * s),
+                (0.83 * s, 0.20 * s),
+                (0.83 * s, 0.80 * s),
+            ],
+            fill=fg_rgba,
+        )
+    elif k == "next":
+        rad = max(1, int(round(0.04 * s)))
+        draw.polygon(
+            [
+                (0.17 * s, 0.20 * s),
+                (0.68 * s, 0.50 * s),
+                (0.17 * s, 0.80 * s),
+            ],
+            fill=fg_rgba,
+        )
+        draw.rounded_rectangle(
+            (0.71 * s, 0.20 * s, 0.84 * s, 0.80 * s),
+            radius=rad,
+            fill=fg_rgba,
+        )
+    elif k == "play":
+        # Optically centered right-pointing triangle (+1 logical px shift right)
+        shift = min(float(scale), 0.08 * s)
+        x0 = 0.23 * s + shift
+        x1 = min(0.89 * s, x0 + 0.54 * s)
+        draw.polygon(
+            [
+                (x0, 0.17 * s),
+                (x1, 0.50 * s),
+                (x0, 0.83 * s),
+            ],
+            fill=fg_rgba,
+        )
+    elif k == "pause":
+        rad = max(1, int(round(0.055 * s)))
+        draw.rounded_rectangle(
+            (0.22 * s, 0.18 * s, 0.42 * s, 0.82 * s),
+            radius=rad,
+            fill=fg_rgba,
+        )
+        draw.rounded_rectangle(
+            (0.58 * s, 0.18 * s, 0.78 * s, 0.82 * s),
+            radius=rad,
+            fill=fg_rgba,
+        )
+    elif k in ("vol", "mute"):
+        # Shared speaker silhouette so vol <-> mute toggle never shifts position
+        speaker_poly = [
+            (0.11 * s, 0.37 * s),
+            (0.27 * s, 0.37 * s),
+            (0.46 * s, 0.19 * s),
+            (0.49 * s, 0.19 * s),
+            (0.49 * s, 0.81 * s),
+            (0.46 * s, 0.81 * s),
+            (0.27 * s, 0.63 * s),
+            (0.11 * s, 0.63 * s),
+        ]
+        draw.polygon(speaker_poly, fill=fg_rgba)
+        if k == "vol":
+            sw = max(2, int(round(0.075 * s)))
+            acx = 0.48 * s
+            acy = 0.50 * s
+            _draw_arc_with_caps(draw, acx, acy, 0.20 * s, -45, 45, sw, fg_rgba)
+            _draw_arc_with_caps(draw, acx, acy, 0.37 * s, -50, 50, sw, fg_rgba)
+        else:
+            sw = max(2, int(round(0.078 * s)))
+            x_a, x_b = 0.60 * s, 0.87 * s
+            y_a, y_b = 0.365 * s, 0.635 * s
+            draw.line([(x_a, y_a), (x_b, y_b)], fill=fg_rgba, width=sw)
+            draw.line([(x_a, y_b), (x_b, y_a)], fill=fg_rgba, width=sw)
+            cap_r = max(1.0, sw * 0.48)
+            for px, py in ((x_a, y_a), (x_b, y_b), (x_a, y_b), (x_b, y_a)):
+                draw.ellipse((px - cap_r, py - cap_r, px + cap_r, py + cap_r), fill=fg_rgba)
+    else:
+        # "media" (and fallback): 3 minimalist audio wave / equalizer columns
+        bw = 0.17 * s
+        gap = 0.105 * s
+        x0 = 0.14 * s
+        y_bot = 0.83 * s
+        rad = max(1, int(round(bw * 0.45)))
+        heights = (0.40 * s, 0.66 * s, 0.50 * s)
+        for idx, bh in enumerate(heights):
+            bx0 = x0 + idx * (bw + gap)
+            draw.rounded_rectangle(
+                (bx0, y_bot - bh, bx0 + bw, y_bot),
+                radius=rad,
+                fill=fg_rgba,
+            )
+
+    bg_rgba = Image.new("RGBA", (ss, ss), (*hex_to_rgb(bg_hex), 255))
+    comp = Image.alpha_composite(bg_rgba, layer).convert("RGB")
+    img = comp.resize((size, size), Image.Resampling.LANCZOS)
+
+    ph = ImageTk.PhotoImage(img)
+    _MEDIA_GLYPH_CACHE[key] = ph
+    while len(_MEDIA_GLYPH_CACHE) > _MEDIA_GLYPH_CACHE_MAX:
+        _MEDIA_GLYPH_CACHE.popitem(last=False)
+    return ph
+
+
 # ==============================================================================
 # NOCHIBARMANAGER
 # ==============================================================================
-# Resting Nochi bar geometry
+# Resting Dynamic Island capsule geometry
+_ISLAND_TOP_GAP  = 8
 _NOCHI_W_DEFAULT = 256
 _NOCHI_W_ACTIVE  = 278
-_NOCHI_H         = 32
+_NOCHI_H         = 28
 _HOVER_DWELL_MS  = 120
-_BOTTOM_R        = 15
+_BOTTOM_R        = 14
 _EAR_W           = 10
 
 # Chroma key placeholder kept for signature compatibility
@@ -1364,13 +1744,13 @@ class _NochiWindow:
         self._hw_led_ph = None
         self._agent_led_ph = None
         self._agent_led2_ph = None
-        self._last_args = (palette, font_d, {}, {}, [], 0)
+        self._last_args = (palette, font_d, {}, {}, [], 0, False)
 
         ml, mt, mr, mb = mon_dict["monitor"]
         nochi_w = _NOCHI_W_DEFAULT
         nochi_h = _NOCHI_H
         x = ml + (mr - ml - nochi_w) // 2
-        y = mt
+        y = mt + _ISLAND_TOP_GAP
 
         self.nochi_w = nochi_w
         self.nochi_h = nochi_h
@@ -1454,8 +1834,9 @@ class _NochiWindow:
             except TypeError:
                 self.on_expand(self.mon)
 
-    def _draw(self, palette, font_d, sys_data, agents_data, devices_data, pulse_phase):
-        self._last_args = (palette, font_d, sys_data, agents_data, devices_data, pulse_phase)
+    def _draw(self, palette, font_d, sys_data, agents_data, devices_data, pulse_phase, media_playing=False, media_phase=None):
+        eff_mp = pulse_phase if media_phase is None else media_phase
+        self._last_args = (palette, font_d, sys_data, agents_data, devices_data, pulse_phase, bool(media_playing), eff_mp)
         try:
             c   = self.canvas
             w   = self.nochi_w
@@ -1493,7 +1874,7 @@ class _NochiWindow:
                 hw_glow = 0.30
 
             led_size = 10
-            cy = h // 2 + 2
+            cy = h // 2
             led_x = 14
             ph_led = get_led_photo(led_size, nbg, hw_col, hw_glow)
             self._hw_led_ph = ph_led
@@ -1516,7 +1897,7 @@ class _NochiWindow:
                 fill=txt_col,
             )
 
-            # ---- Center: live HH:MM tucked cleanly below camera dot ----
+            # ---- Center: live HH:MM vertically centered in capsule ----
             now_str = time.strftime("%H:%M")
             text_col = pal.get("text", "#f5f5f7")
             c.create_text(
@@ -1586,12 +1967,27 @@ class _NochiWindow:
                 )
                 leds_right = ((rled_x, agent_led_col, ag_glow),)
 
+            media_col = pal.get("ok", pal.get("accent", "#4ade80"))
+            show_media_eq = bool(media_playing)
+            if show_media_eq:
+                eq_x0 = w // 2 + 27
+                eq_y_bot = min(h - 3, cy + 5)
+                for idx, bh in enumerate(_calc_media_eq_heights(eff_mp)):
+                    bx0 = eq_x0 + idx * 4
+                    c.create_rectangle(
+                        bx0, eq_y_bot - bh, bx0 + 2, eq_y_bot,
+                        fill=media_col, outline="",
+                    )
+
             rgba_img = render_nochi_bar_rgba(
                 w, h, _BOTTOM_R, nbg, nbd, self._hovered,
                 mono_font, ui_font,
                 hw_col, hw_glow, left_text, txt_col,
                 now_str, text_col,
                 leds_right, badge_text=badge_text, badge_col=badge_col,
+                media_playing=show_media_eq,
+                media_phase=eff_mp,
+                media_col=media_col,
             )
             self._last_rgba = rgba_img
             if self._hwnd:
@@ -1600,10 +1996,11 @@ class _NochiWindow:
         except Exception:
             pass
 
-    def update_data(self, palette, font_d, sys_data, agents_data, devices_data, pulse_phase):
+    def update_data(self, palette, font_d, sys_data, agents_data, devices_data, pulse_phase, media_playing=False, media_phase=None):
         run_cnt  = int((agents_data or {}).get("run",  0))
         done_cnt = int((agents_data or {}).get("done", 0))
         wait_cnt = int((agents_data or {}).get("wait", 0))
+        mp = bool(media_playing)
         bat_low = False
         if devices_data:
             bat_low = any(
@@ -1611,19 +2008,23 @@ class _NochiWindow:
                 and isinstance(d.get("level"), (int, float)) and d["level"] <= 20
                 for d in devices_data
             )
-        single_active = (run_cnt > 0 and done_cnt == 0) or (done_cnt > 0 and run_cnt == 0 and wait_cnt == 0)
+        single_active = (
+            (run_cnt > 0 and done_cnt == 0)
+            or (done_cnt > 0 and run_cnt == 0 and wait_cnt == 0)
+            or (wait_cnt > 0 and mp)
+        )
         new_w = _NOCHI_W_ACTIVE if (single_active or bat_low) else _NOCHI_W_DEFAULT
         size_changed = (new_w != self.nochi_w)
         if size_changed:
             self.nochi_w = new_w
             ml, mt, mr, mb = self.mon["monitor"]
             self.x = ml + (mr - ml - new_w) // 2
-            self.y = mt
+            self.y = mt + _ISLAND_TOP_GAP
             self.canvas.config(width=new_w)
             self.win.geometry(f"{new_w}x{self.nochi_h}+{self.x}+{self.y}")
             self.win.update_idletasks()
         self._palette = palette
-        self._draw(palette, font_d, sys_data, agents_data, devices_data, pulse_phase)
+        self._draw(palette, font_d, sys_data, agents_data, devices_data, pulse_phase, media_playing=mp, media_phase=media_phase)
         if size_changed and self._hwnd and not self._hidden:
             u32.SetWindowPos(
                 self._hwnd, HWND_TOPMOST,
@@ -1692,8 +2093,8 @@ class _NochiWindow:
 
 class NochiBarManager:
     """
-    Manages the resting Apple Nochi window(s) across monitors.
-    Anchors at top-center of each active monitor, flush against the top bezel.
+    Manages the resting Dynamic Island capsule window(s) across monitors.
+    Anchors at top-center of each active monitor, floating _ISLAND_TOP_GAP px below top edge.
     """
 
     def __init__(
@@ -1719,6 +2120,7 @@ class NochiBarManager:
         self._agents_data = {}
         self._devices_data = []
         self._pulse_phase  = 0
+        self._media_playing = False
 
         self.rebuild()
 
@@ -1743,17 +2145,22 @@ class NochiBarManager:
             )
             self._windows.append(nw)
 
-    def update_data(self, sys_data, agents_data, devices_data, pulse_phase):
+    def update_data(self, sys_data, agents_data, devices_data, pulse_phase, media_playing=False, media_phase=None):
         self._sys_data     = sys_data or {}
         self._agents_data  = agents_data or {}
         self._devices_data = devices_data or []
         self._pulse_phase  = int(pulse_phase)
+        self._media_playing = bool(media_playing)
         palette = self._get_palette()
         font_d  = self._get_font()
         for nw in self._windows:
             try:
-                nw.update_data(palette, font_d, self._sys_data, self._agents_data,
-                               self._devices_data, self._pulse_phase)
+                nw.update_data(
+                    palette, font_d, self._sys_data, self._agents_data,
+                    self._devices_data, self._pulse_phase,
+                    media_playing=self._media_playing,
+                    media_phase=media_phase,
+                )
             except Exception:
                 pass
 
@@ -1780,7 +2187,7 @@ class NochiBarManager:
         # Fallback: compute
         nochi_w = _NOCHI_W_DEFAULT
         x = ml + (mr - ml - nochi_w) // 2
-        return (x, mt, nochi_w, _NOCHI_H)
+        return (x, mt + _ISLAND_TOP_GAP, nochi_w, _NOCHI_H)
 
     def destroy(self):
         for nw in self._windows:

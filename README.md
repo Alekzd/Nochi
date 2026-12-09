@@ -1,100 +1,119 @@
 # Nochi
 
-Thanh thông báo nổi cạnh trên màn hình (Upper-Center Floating Bar) cho Windows 10/11. Nochi hoạt động hoàn toàn độc lập, không bắt buộc cài đặt T3 Code hay bất kỳ công cụ AI nào.
+A floating **Dynamic Island** desktop utility for Windows 10/11 (floating 8px below the top screen edge with four rounded corners). Nochi runs completely standalone and does not require T3 Code or any AI tooling.
 
-## Tính năng chính
+## Core Features
 
-- **SYSTEM**: Giám sát CPU, RAM, dung lượng ổ đĩa (`C:\`) và tốc độ mạng tải xuống/tải lên theo thời gian thực.
-- **DEVICES**: Theo dõi pin thiết bị ngoại vi qua Bluetooth Classic/BLE, USB/HID (chuột không dây CompX), XInput (tay cầm) và thiết bị Apple USB; phát hiện thụ động dongle bàn phím 2.4G mà không can thiệp I/O.
-- **PASS**: Bộ tạo mật khẩu ngẫu nhiên chuẩn Proton tích hợp sẵn.
-- **AGENTS & QUOTA (tùy chọn)**: Tự động nhận diện các phiên AI cục bộ (Antigravity, Codex CLI, Claude Code, T3 Code) nếu có trên máy. Nếu không có công cụ AI, Nochi tự động ẩn các mục AI để vận hành ở chế độ phần cứng thuần túy.
+- **Floating Dynamic Island & Slide-Out Companion Wings**:
+  - Compact top-center capsule displays the clock, active agent indicators, and an 18 FPS 3-bar mini equalizer while media is playing.
+  - Symmetric expanded header with `MEDIA` on the left, a centered clock pill (shows a green dot when `Keep Open` is enabled; click to close open wings and return to `HOME`), and collapse `^` + `CFG` on the right.
+  - Clicking `MEDIA` or `CFG` slides out independent full-height companion wings (`8px` gap outside the main island; both wings can stay open simultaneously, with automatic in-panel fallback on narrow monitors).
+- **MEDIA Wing & Optional Browser Bridge**:
+  - **NOW PLAYING**: Reads live Windows SMTC sessions with album art, playback controls (`PREV` / `PLAY-PAUSE` / `NEXT`), timeline progress, and interactive seeking.
+  - **ACTIVE SOURCES**: Lists active SMTC sessions and lets you switch playback focus directly.
+  - **UP NEXT / RECENTLY PLAYED**: Displays live SoundCloud, YouTube, YouTube Music, and Spotify Web queues plus exact video/track timeline and click-to-jump seeking via the optional loopback Browser Extension Bridge (`127.0.0.1:38471`, see [browser_bridge/INSTALL.md](browser_bridge/INSTALL.md)).
+- **CFG Wing (Dropdown Preferences)**:
+  - Organized into `SETTINGS` (`Keep Open`, `Hover`, `Startup`, `Displays`), `PREFERENCES` (`Panel Width`, `Font Family`, `Motion Curve`, `Device Poll` dropdowns + `Opacity` slider), `MODULES` (`Quota`, `Agents`, `Pass`, `Media`), and `QUICK ACTIONS` (`Rescan Devices`, `Refresh Quota`, `Open Log`).
+- **SYSTEM**: Real-time CPU, RAM, disk (`C:\`), and upload/download network throughput.
+- **DEVICES**: Tracks peripheral battery and connection state across Bluetooth Classic/BLE, CompX 2.4G wireless mice (e.g., VXE), XInput controllers, and Apple USB devices, plus passive zero-IO Win32 Raw Input activity tracking for 2.4G keyboards (GMK81, Akko) and wireless mice (HyperWork Silentium `VID_25A7&PID_FA61` / BLE `HPW-MS1`).
+- **PASS**: Built-in Proton-style random password generator with Windows clipboard history exclusion (`Win+V`) and 45-second auto-clear.
+- **AGENTS & QUOTA (Optional)**: Auto-discovers local AI CLI/IDE tools (Antigravity, Codex CLI, Claude Code, T3 Code) when present, and automatically hides AI sections on hardware-only machines.
 
-## Cài đặt 1-Click
+## 1-Click Installation
 
-Chạy file `install_nochi.bat` (không cần quyền Administrator):
+Run `install_nochi.bat` (no Administrator privileges required):
 
-- Tự động dò tìm Python >= 3.10 có `tkinter`, bỏ qua Microsoft Store stub (`WindowsApps`).
-- Nếu máy chưa có Python đạt chuẩn, tự động cài Python 3.12 ở phạm vi người dùng (`--scope user`) qua `winget --source winget` hoặc trình cài đặt chính thức từ `python.org` (tải qua TLS 1.2 và kiểm tra chữ ký Authenticode `CN=Python Software Foundation`).
-- Tạo môi trường ảo cô lập `.venv\` và cài đặt thư viện từ `requirements.txt` (`pillow>=11.0.0`, `pystray>=0.19.5`), có cơ chế fallback sang `--user` nếu `.venv` bị chặn chính sách.
-- Sinh biểu tượng `nochi.ico`, tạo shortcut `Nochi.lnk` trên Desktop và Start Menu, sau đó khởi chạy Nochi.
+- Automatically detects Python >= 3.10 with `tkinter`, skipping Microsoft Store stubs (`WindowsApps`).
+- If no compatible Python is found, installs Python 3.12 per-user (`--scope user`) via `winget --source winget` or the official `python.org` installer (downloaded over TLS 1.2 with Authenticode signature verification for `CN=Python Software Foundation`).
+- Creates an isolated `.venv\` and installs dependencies from `requirements.txt` (`pillow>=11.0.0`, `pystray>=0.19.5`, and `winrt-Windows.*` packages for SMTC), with automatic `--user` fallback if `.venv` creation is restricted by policy.
+- Generates `nochi.ico`, creates `Nochi.lnk` shortcuts on the Desktop and Start Menu, and launches Nochi.
 
-Các tham số tùy chọn khi gọi `install_nochi.bat` hoặc `setup_nochi.ps1`:
+Optional parameters for `install_nochi.bat` or `setup_nochi.ps1`:
 
-| Tham số | Mô tả |
+| Parameter | Description |
 | --- | --- |
-| `-NoLaunch` | Cài đặt môi trường và shortcut nhưng không mở ứng dụng ngay |
-| `-OfflineDir <đường_dẫn>` | Chỉ định thư mục chứa các file `.whl` để cài đặt ngoại tuyến |
-| `-PythonInstallerSha256 <hash>` | Kiểm chứng thêm mã băm SHA-256 cho bộ cài Python tải từ `python.org` |
-| `-EnableAutostart` | Bật tự khởi chạy cùng Windows |
-| `-CreateDesktopShortcut:$false` | Bỏ qua tạo shortcut ngoài Desktop |
-| `-CreateStartMenuShortcut:$false` | Bỏ qua tạo shortcut trong Start Menu |
+| `-NoLaunch` | Install environment and shortcuts without launching immediately |
+| `-OfflineDir <path>` | Point to a local folder of `.whl` packages for offline installation |
+| `-PythonInstallerSha256 <hash>` | Enforce an expected SHA-256 hash when downloading Python from `python.org` |
+| `-EnableAutostart` | Enable start with Windows |
+| `-CreateDesktopShortcut:$false` | Skip creating the Desktop shortcut |
+| `-CreateStartMenuShortcut:$false` | Skip creating the Start Menu shortcut |
 
-## Khởi chạy và Gỡ cài đặt
+## Launch and Uninstall
 
-- **Khởi chạy**: Mở `launch_nochi.bat` hoặc dùng shortcut `Nochi` trên Desktop / Start Menu. Launcher tự động ưu tiên theo thứ tự: `Nochi.exe` -> `dist\Nochi.exe` -> `.venv\Scripts\pythonw.exe` -> Python hệ thống có đủ `tkinter`/`PIL`/`pystray`. Nếu thiếu Python hoặc thư viện, launcher tự gọi `install_nochi.bat`.
-- **Gỡ cài đặt**: Chạy `uninstall_nochi.bat` để dừng tiến trình Nochi đang chạy trong thư mục hiện tại, xóa khóa tự khởi chạy trong Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), xóa các shortcut tại Startup/Desktop/Start Menu và dọn thư mục `.venv\`. Các tệp cấu hình cá nhân (`nochi_config.json`, `nochi_oauth.json`) được giữ nguyên.
+- **Launch**: Run `launch_nochi.bat` or use the `Nochi` shortcut on your Desktop / Start Menu. The launcher resolves in priority order: `Nochi.exe` -> `dist\Nochi.exe` -> `.venv\Scripts\pythonw.exe` -> system Python with `tkinter`/`PIL`/`pystray`. If Python or dependencies are missing, it invokes `install_nochi.bat` automatically.
+- **Uninstall**: Run `uninstall_nochi.bat` to stop running Nochi processes from the current directory, remove the Windows startup registry entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), delete Startup/Desktop/Start Menu shortcuts, and clean up `.venv\`. Personal configuration files (`nochi_config.json`, `nochi_oauth.json`) are preserved.
 
-## Đóng gói Portable `.exe` và Cài đặt Offline
+## Portable `.exe` Build and Offline Setup
 
-### Build file `.exe` độc lập
+### Build a standalone `.exe`
 
-Chạy `build_exe.bat` để đóng gói thành tệp chạy đơn lẻ `dist\Nochi.exe` bằng PyInstaller (`>=6.0.0`, không yêu cầu máy đích cài sẵn Python). Script tự tạo `.venv\` qua `install_nochi.bat -NoLaunch` và tự cài PyInstaller nếu chưa có.
+Run `build_exe.bat` to package a single-file `dist\Nochi.exe` using PyInstaller (`>=6.0.0`, no Python required on the target PC). The script bootstraps `.venv\` via `install_nochi.bat -NoLaunch` and installs PyInstaller automatically if needed.
 
-### Cài đặt trên máy không có Internet (Offline)
+### Offline installation (air-gapped machines)
 
-1. Trên máy có mạng, tải các gói `.whl` của `pillow` và `pystray` vào thư mục `wheels\` đặt cạnh `setup_nochi.ps1` (ví dụ: `pip download -r requirements.txt -d wheels`).
-2. Sao chép thư mục `Nochi` sang máy đích và chạy `install_nochi.bat` (script tự phát hiện thư mục `wheels\`) hoặc truyền `-OfflineDir <đường_dẫn>`.
+1. On an online machine, download wheel packages into a `wheels\` directory next to `setup_nochi.ps1`:
+   ```bat
+   pip download -r requirements.txt -d wheels
+   ```
+2. Copy the `Nochi` folder to the target machine and run `install_nochi.bat` (auto-detects `wheels\`) or pass `-OfflineDir <path>`.
 
-## Bảng tương thích chế độ hoạt động
+## Optional Browser Media Bridge (`browser_bridge/`)
 
-| Chế độ | Điều kiện trên máy | Thành phần hoạt động |
+Windows SMTC does not expose browser queue lists or video durations for Firefox/Zen tabs. Load the optional companion extension from `browser_bridge/` to unlock live `UP NEXT` queues and accurate timeline/seek sync for SoundCloud, YouTube, YouTube Music, and Spotify Web over loopback `http://127.0.0.1:38471` (strict localhost-only CORS allowlist). See [browser_bridge/INSTALL.md](browser_bridge/INSTALL.md) for Zen/Firefox and Chrome/Edge setup steps.
+
+## Compatibility Matrix
+
+| Mode | Requirements | Active Components |
 | --- | --- | --- |
-| Thuần Desktop / Hardware | Chỉ cần Windows 10/11 | Thanh nổi Nochi, SYSTEM (CPU/RAM/C:/Network), DEVICES (pin ngoại vi), PASS (tạo mật khẩu), tùy biến giao diện/đa màn hình |
-| Standalone AI CLI / IDE | Có thư mục `~/.gemini`, `~/.codex/auth.json`, hoặc `~/.claude/.credentials.json` | Toàn bộ tính năng Hardware + đọc quota/trạng thái Antigravity, Codex CLI, Claude Code |
-| T3 Code | Có `~/.t3/userdata/settings.json` và `statev2.sqlite` | Toàn bộ tính năng trên + theo dõi danh sách `providerInstances` và các tác vụ agent đang chạy từ T3 Code |
+| Desktop / Hardware Only | Windows 10/11 | Floating Dynamic Island (8px top gap, 4 rounded corners, 18 FPS equalizer), Left `MEDIA` & Right `CFG` slide-out wings, SMTC + optional Browser Bridge, `SYSTEM`, `DEVICES`, `PASS`, multi-monitor & dropdown customization |
+| Standalone AI CLI / IDE | `~/.gemini`, `~/.codex/auth.json`, or `~/.claude/.credentials.json` | All Hardware features + Antigravity, Codex CLI, and Claude Code quota/status monitoring |
+| T3 Code | `~/.t3/userdata/settings.json` and `statev2.sqlite` | All features above + T3 Code `providerInstances` and live agent task tracking |
 
-## Cấu hình OAuth tùy chọn (`nochi_oauth.json`)
+## Optional OAuth Configuration (`nochi_oauth.json`)
 
-Nochi không lưu khóa OAuth cứng trong mã nguồn. Nếu muốn bật tính năng tự làm mới (refresh) token cho tài khoản Antigravity độc lập:
+Nochi never hardcodes OAuth credentials. To enable automatic token refresh for standalone Antigravity accounts:
 
-1. Sao chép tệp mẫu [nochi_oauth.example.json](nochi_oauth.example.json) thành `nochi_oauth.json` (tệp này đã được đưa vào `.gitignore`).
-2. Điền giá trị `client_id` và `client_secret` hợp lệ vào `nochi_oauth.json`, hoặc thiết lập biến môi trường `NOCHI_OAUTH_CLIENT_ID` và `NOCHI_OAUTH_CLIENT_SECRET`.
-3. Nếu không sử dụng Antigravity hoặc không cần tự refresh token, có thể bỏ qua hoàn toàn bước này.
+1. Copy [nochi_oauth.example.json](nochi_oauth.example.json) to `nochi_oauth.json` (git-ignored).
+2. Populate valid `client_id` and `client_secret` values, or set environment variables `NOCHI_OAUTH_CLIENT_ID` and `NOCHI_OAUTH_CLIENT_SECRET`.
+3. Skip this step entirely if you do not use Antigravity or do not need automatic token refresh.
 
-## Phím tắt và Điều khiển
+## Shortcuts and Controls
 
-| Thao tác | Chức năng |
+| Action | Behavior |
 | --- | --- |
-| `Alt+Shift+N` | Phím tắt chính để mở hoặc thu gọn bảng Nochi trên màn hình chứa con trỏ |
-| ``Alt+` `` | Phím tắt phụ (tự kích hoạt nếu không bị ứng dụng khác chiếm giữ) |
-| Hover thanh Nochi | Di chuột lên thanh nổi cạnh trên để mở nhanh chế độ xem trước (bật/tắt tại `Hover: ON/OFF` trong `CFG`) |
-| Click ra ngoài bảng | Tự động thu gọn bảng về thanh nổi khi chưa bật `PIN` |
-| `PIN` | Giữ bảng luôn mở trên màn hình, bỏ qua tự thu gọn khi click ra ngoài |
-| `Esc` | Thu gọn bảng ngay lập tức khi cửa sổ Nochi đang có focus |
-| Menu System Tray | Chuột phải biểu tượng khay hệ thống: `Toggle (Alt+Shift+N)`, `Generate Password`, `Sync Quota`, `Rescan Devices`, `Start with Windows`, `Quit` |
+| `Alt+Shift+N` | Primary global hotkey to toggle Nochi on the monitor under the cursor |
+| ``Alt+` `` | Secondary hotkey (registered automatically if unused by other apps) |
+| Hover top pill | Expand Nochi on hover (toggle via `Hover` in the `CFG` wing) |
+| Click outside | Auto-collapse when `Keep Open` is off |
+| `Keep Open` (`CFG`) | Pin the expanded island open and show a green indicator dot in the clock pill |
+| `Esc` | Close open companion wings first (or return to `HOME`), then collapse Nochi |
+| System Tray Menu | Right-click tray icon: `Toggle (Alt+Shift+N)`, `Generate Password`, `Sync Quota`, `Rescan Devices`, `Start with Windows`, `Quit` |
 
-## Quyền riêng tư và Bảo mật
+## Privacy and Security
 
-- **Chỉ đọc dữ liệu cục bộ**: Cơ sở dữ liệu T3 Code `statev2.sqlite` được mở ở chế độ chỉ đọc (`?mode=ro`); tệp `auth.json` của Codex CLI chỉ làm mới token trên RAM (không ghi đè tệp gốc); `.credentials.json` của Claude Code chỉ đọc.
-- **Giám sát bàn phím Zero-IO**: `KeyboardActivityMonitor` chỉ đọc metadata `RID_HEADER` qua Win32 Raw Input để nhận biết hoạt động gõ phím phục vụ cập nhật thiết bị, không đọc nội dung phím bấm (không keylogger) và không mở handle HID tới dongle bàn phím 2.4G.
-- **Bảo vệ clipboard cho PASS**: Mật khẩu sao chép từ mục `PASS` áp dụng cơ chế loại trừ khỏi lịch sử clipboard Windows (`Win+V`) và tự động xóa khỏi clipboard sau 45 giây.
-- **Siết quyền tệp OAuth cục bộ**: Nếu sử dụng `nochi_oauth.json`, chạy lệnh sau để giới hạn chỉ tài khoản Windows hiện tại được đọc tệp:
+- **Read-only local inspection**: T3 Code's `statev2.sqlite` is opened read-only (`?mode=ro`); Codex CLI `auth.json` refreshes tokens in RAM only without modifying disk; Claude Code `.credentials.json` is read-only.
+- **Zero-IO peripheral activity tracking**: `KeyboardActivityMonitor` reads Win32 Raw Input `RID_HEADER` device handles only (no keystrokes, scan codes, coordinates, or clicks; zero `CreateFileW` HID IO against 2.4G keyboard or Areson mouse dongles).
+- **Protected `PASS` clipboard**: Passwords copied from `PASS` are excluded from Windows Clipboard History (`Win+V`) and automatically cleared after 45 seconds.
+- **Loopback-only media bridge**: The optional browser bridge binds strictly to `127.0.0.1:38471` with a host/origin allowlist.
+- **Restrict local OAuth file permissions**: If using `nochi_oauth.json`, restrict ACLs to the current Windows user:
+  ```bat
+  icacls nochi_oauth.json /inheritance:r /grant:r "%USERNAME%:R"
+  ```
+- **Zero telemetry**: No analytics or external tracking. See [SECURITY.md](SECURITY.md) for the full security policy.
 
-```bat
-icacls nochi_oauth.json /inheritance:r /grant:r "%USERNAME%:R"
-```
+## Troubleshooting
 
-- **Không telemetry**: Nochi không thu thập hoặc gửi bất kỳ dữ liệu phân tích nào ra ngoài. Xem chi tiết chính sách bảo mật tại [SECURITY.md](SECURITY.md).
+- **Hotkey conflicts**: If `Alt+Shift+N` or ``Alt+` `` is claimed by another app, close the conflicting app or use hover/click on the top pill and the System Tray menu.
+- **Windows SmartScreen warning**: Unsigned `.bat` scripts or self-built `Nochi.exe` binaries may trigger SmartScreen; choose `More info` -> `Run anyway` after reviewing the local source, or build locally with `build_exe.bat`.
+- **Offline installs**: Pre-populate `wheels\` next to `setup_nochi.ps1` before running `install_nochi.bat`, or pass `-OfflineDir <path>`.
+- **Restricted `.venv` creation**: Launch via `install_nochi.bat` (passes `-ExecutionPolicy Bypass`); if `.venv` creation is still blocked, `setup_nochi.ps1` automatically falls back to `pip install --user`.
+- **Diagnostics**: Inspect `nochi.log` in the installation folder for startup, dependency, or device logs.
 
-## Khắc phục sự cố
+## Configuration, Testing, and License
 
-- **Xung đột phím tắt**: Nếu `Alt+Shift+N` hoặc ``Alt+` `` bị phần mềm khác chiếm giữ, hãy đóng ứng dụng gây xung đột hoặc dùng thao tác hover/click thanh Nochi và menu System Tray.
-- **Cảnh báo Windows SmartScreen**: Khi chạy `.bat` hoặc `Nochi.exe` tự đóng gói, Windows có thể hiển thị cảnh báo tệp chưa ký chứng chỉ thương mại; chọn `More info` -> `Run anyway` sau khi xác minh mã nguồn cục bộ, hoặc tự build trực tiếp qua `build_exe.bat`.
-- **Cài đặt trên máy không có Internet**: Đặt sẵn các tệp `.whl` vào thư mục `wheels\` cạnh `setup_nochi.ps1` rồi chạy `install_nochi.bat`, hoặc truyền tham số `-OfflineDir <đường_dẫn>`.
-- **Tạo `.venv` bị chính sách hệ thống chặn**: Chạy qua `install_nochi.bat` (đã truyền `-ExecutionPolicy Bypass`); nếu môi trường vẫn chặn tạo `.venv`, `setup_nochi.ps1` tự động chuyển sang cài thư viện với `--user`.
-- **Kiểm tra nhật ký hoạt động**: Xem tệp `nochi.log` trong thư mục cài đặt để chẩn đoán lỗi khởi động, thư viện hoặc thiết bị.
-
-## Cấu hình mẫu và Giấy phép
-
-- Cấu hình giao diện và mô-đun mặc định có thể tham khảo tại [nochi_config.example.json](nochi_config.example.json) (lưu thành `nochi_config.json` hoặc chỉnh trực tiếp trong mục `CFG`).
-- Dự án phát hành theo giấy phép MIT, xem chi tiết tại [LICENSE](LICENSE).
+- Reference configuration (15 keys including `show_media`): [nochi_config.example.json](nochi_config.example.json) (save as `nochi_config.json` or adjust live in the `CFG` wing).
+- Automated test suites:
+  - `python verify_nochi.py`: 170 regression checks covering compilation, `NON_ASCII == 0`, DPI layout, multi-provider quota, security hardening, Dynamic Island companion wings, multimedia, and peripheral activity tracking.
+  - `python test_media_ext.py`: Unit tests for the loopback Media Bridge server, CORS allowlist, and browser extension manifest.
+- Licensed under the MIT License; see [LICENSE](LICENSE).

@@ -1,10 +1,10 @@
 # Nochi -- Architecture & Module Interface Contract
 
 ## Design Vision
-An authentic **Nochi Upper-Center Floating Bar** for Windows 10 and Windows 11 (universal standalone hardware/password bar with optional local AI agent and quota telemetry):
-- **Resting state**: Sleek OLED black notch anchored flush to the **top-center** bezel of the screen (`y = rcMonitor.top`, horizontally centered). Rendered with ULW per-pixel alpha (`render_nochi_bar_rgba` + `update_layered_pil_rgba`) featuring flat top flush with screen edge, rounded bottom corners, live glanceable telemetry (HW LED + CPU%/low-battery badge, center camera dot + `HH:MM` clock, right Agents RUN/DONE/WAIT/IDLE badge or dual-LED indicator).
-- **Expanded state**: VSync-locked (`DwmFlush`) **top-center drop-down morph animation** driven by `ANIM_STYLES` (`fluid_spring`, `prom_silk`, `m3_expressive`, `hyper_crisp`), anchored flush at `y = rcMonitor.top` and horizontally centered. Uses Win11 DWM rounded corners (`_DWM_PANEL_R = 8`, `_DWM_TOP_HIDE = 8`) or Win10 fallback (`_panel_top_inset = 0`, `apply_top_flush_region(..., bottom_radius=12, set_dwm=False)`).
-- **Universal auto-hide & modular drawer**: Works cleanly on Windows desktops with zero AI tools installed (`has_any_agent_sources() == False` hides `QUOTA` and `AGENTS` when set to `"auto"`). Users can override `show_quota`, `show_agents`, and `show_pass` in the collapsible 8-row `CFG` drawer.
+An authentic **Floating Dynamic Island** for Windows 10 and Windows 11 (universal standalone hardware/password island with optional local AI agent and quota telemetry):
+- **Resting state**: Sleek OLED black floating Dynamic Island capsule anchored **top-center** with an 8px top gap (`y = rcMonitor.top + _ISLAND_TOP_GAP`, `_ISLAND_TOP_GAP = 8`, horizontally centered). Rendered with ULW per-pixel alpha (`render_nochi_bar_rgba` + `update_layered_pil_rgba`) featuring all 4 corners smoothly rounded (strict `alpha = 0` outside all 4 corners), live glanceable telemetry (HW LED + CPU%/low-battery badge, clean centered `HH:MM` clock with no camera dot + animated 3-bar mini Equalizer when `media_playing=True`, right Agents RUN/DONE/WAIT/IDLE badge or dual-LED indicator).
+- **Expanded state & 3-Tab Pop-Out Spring Morph**: VSync-locked (`DwmFlush`) **Floating Dynamic Island expand/collapse morph** driven by `ANIM_STYLES` (`fluid_spring`, `prom_silk`, `m3_expressive`, `hyper_crisp`), floating at `y = rcMonitor.top + _ISLAND_TOP_GAP` (`_panel_top_inset = 0`) and horizontally centered with all 4 corners rounded. Uses Win11 native DWM rounded corners (`corner_pref = 2`, `SetWindowRgn = 0` at rest) or Win10 fallback (`apply_island_region(..., radius=14)`). Inside the panel, `_switch_tab()` transitions across `_TAB_ORDER = ("media", "home", "cfg")` via **Pop-Out Spring Morph** (`apply_island_region` during morph, releasing region and restoring DWM rounding on completion) under a fixed header bar with `<` and `>` tab-cycle buttons (`_cycle_tab(-1/+1)`) flanking the clean center clock pill (no camera dot).
+- **Universal auto-hide & modular drawer**: Works cleanly on Windows desktops with zero AI tools installed (`has_any_agent_sources() == False` hides `QUOTA` and `AGENTS` when set to `"auto"`). Users can override `show_quota`, `show_agents`, `show_pass`, and `show_media` (15 config keys total) in the dedicated 8-row `CFG` tab.
 - **Pure ASCII source files** (`NON_ASCII=0` in all `.py` / `.pyw` / `.ps1` / `.bat` files) to guarantee clean Windows `pythonw.exe` and shell execution without encoding issues.
 - **Zero-interference peripheral battery monitor**: NEVER opens `CreateFileW`, NEVER calls `HidD_GetProductString`, NEVER writes raw HID reports to keyboard dongles (`VID_320F&PID_5088`, `VID_25A7&PID_FA19`). Tracks keyboard 2.4G activity passively via `KeyboardActivityMonitor` (Win32 Raw Input `RID_HEADER` only), detects keyboard 2.4G dongles passively via SetupDi path strings, and throttles CompX 2.4G mouse battery polling to >= 60s with cached HID path.
 
@@ -57,6 +57,10 @@ Pure Python + ctypes Win32 backend module (NO tkinter / PIL / pystray UI imports
       - Detect `has_gmk81_24g` / `has_akko_24g` strictly from lowercase SetupDi path string; delegate keyboard activity detection to `KeyboardActivityMonitor`.
       - Cache CompX (`vid_3554`) vendor HID path (`UsagePage=0xFF02, Usage=0x0002, OutLen=17`) for 300s; query CompX battery at most once every 60s.
       - Passive BT Classic/BLE via `bthprops.cpl` + `cfgmgr32`, System Battery, XInput, Apple USB.
+  - `MediaMonitor`:
+    - Windows SMTC Now Playing telemetry (`winrt-Windows.Media.Control` / `Storage.Streams` on a dedicated daemon asyncio loop with bounded thumbnail cache) + pure-ctypes Windows Core Audio Master Volume (`IAudioEndpointVolume` via `IMMDeviceEnumerator`).
+    - `poll() -> dict` returning 18 keys (`has_media`, `smtc_available`, `status`, `title`, `artist`, `album`, `app_name`, `position_sec`, `duration_sec`, `can_seek`, `thumbnail_bytes`, `thumbnail_key`, `session_index`, `session_count`, `sessions`, `vol`, `muted`, `vol_available`).
+    - Control methods: `play_pause()`, `next_track()`, `prev_track()`, `seek_fraction(frac)`, `cycle_session(delta=1)`, `get_volume()`, `set_volume(frac)`, `toggle_mute()`, `stop()`.
   - Quota functions:
     - `discover_all_accounts() -> list[dict]`
     - `check_accounts_changed(known_sigs: set) -> tuple[bool, list[dict]]`
@@ -77,7 +81,7 @@ Nochi checks `~/.t3/userdata/settings.json` and the relevant credential files ev
 ---
 
 ### 2. `nochi_ui.py`
-Win32 monitor/window surface helpers + PIL/Tkinter high-DPI visual engine + resting Upper-Center Notch bar (`NochiBarManager`).
+Win32 monitor/window surface helpers + PIL/Tkinter high-DPI visual engine + resting Floating Dynamic Island bar (`NochiBarManager`).
 
 **Must export:**
 - Themes & Fonts:
@@ -95,6 +99,7 @@ Win32 monitor/window surface helpers + PIL/Tkinter high-DPI visual engine + rest
   - `is_win11() -> bool`
   - `apply_win11_dwm(hwnd: int, border_hex: str = None, rounded: bool = True, corner_pref: int = 2) -> None`
   - `apply_top_flush_region(hwnd: int, w: int, h: int, bottom_radius: int = 18, set_dwm: bool = True, redraw: bool = True) -> None`
+  - `apply_island_region(hwnd: int, w: int, h: int, radius: int = 14, redraw: bool = True, left_x: int = 0) -> bool`
   - `get_all_monitors_full() -> list[dict]` returning `{"monitor": (ml, mt, mr, mb), "work": (wl, wt, wr, wb), "is_primary": bool}`
   - `has_monitor_above(mon_dict: dict, all_mons: list[dict] = None) -> bool`
   - `get_cursor_pos() -> tuple[int, int]`
@@ -110,12 +115,12 @@ Win32 monitor/window surface helpers + PIL/Tkinter high-DPI visual engine + rest
   - `get_dot_photo(diameter, bg_hex, fill_hex, outline_hex)`
   - `get_led_photo(size, bg_hex, core_hex, glow_strength=0.0)`
   - `get_nochi_bar_photo(w, h, bottom_r, ear_w, outer_key_hex, fill_hex, border_hex, hovered=False)`
-  - `render_nochi_bar_rgba(...) -> PIL.Image.Image` (4x supersampled BICUBIC shapes/LEDs + 1x FreeType text with strict alpha = 0 outside rounded bottom corners)
-  - Provider logo helpers: `get_agy_logo_photo(size, bg_hex)`, `get_codex_logo_photo(size, bg_hex)`, `get_claude_logo_photo(size, bg_hex)`
+  - `render_nochi_bar_rgba(..., media_playing=False, media_phase=0, media_col=None) -> PIL.Image.Image` (4x supersampled BICUBIC capsule/LEDs/mini-Equalizer + 1x FreeType text with strict alpha = 0 outside all 4 rounded corners and no camera dot)
+  - Provider logo & multimedia visual helpers: `get_agy_logo_photo(size, bg_hex)`, `get_codex_logo_photo(size, bg_hex)`, `get_claude_logo_photo(size, bg_hex)`, `get_album_art_photo(thumb_bytes, cache_key, size=56, radius=10, ...)` (LRU <= 32, vinyl placeholder fallback), `get_media_glyph_photo(kind, size, fg_hex, bg_hex)` (7 vector kinds: `prev`, `next`, `play`, `pause`, `vol`, `mute`, `media`)
 - `NochiBarManager`:
   - Manages the resting upper-center Nochi layered window(s) across monitors via `WS_EX_LAYERED` + `update_layered_pil_rgba`.
-  - Supports single-LED status (`RUN`, `DONE`, `WAIT`, `IDLE`) and **DONE 2-LED** simultaneous indicator when `(run_cnt > 0 or wait_cnt > 0) and done_cnt > 0` (renders two side-by-side glowing LEDs on the right wing without overlapping text).
-  - Methods: `rebuild()`, `update_data(sys_data, agents_data, devices_data, pulse_phase)`, `show()`, `hide()`, `keep_topmost()`, `get_nochi_rect(mon_dict)`, `destroy()`.
+  - Supports single-LED status (`RUN`, `DONE`, `WAIT`, `IDLE`), **DONE 2-LED** simultaneous indicator when `(run_cnt > 0 or wait_cnt > 0) and done_cnt > 0`, and animated 3-bar mini Equalizer when `media_playing=True`.
+  - Methods: `rebuild()`, `update_data(sys_data, agents_data, devices_data, pulse_phase, media_playing=False)`, `show()`, `hide()`, `keep_topmost()`, `get_nochi_rect(mon_dict)`, `destroy()`.
 
 ---
 
@@ -125,26 +130,30 @@ Main application entry point combining `nochi_monitors.py` and `nochi_ui.py`.
 - **Frozen & dependency guard**: Resolves `_APP_DIR` using `sys.executable` when `getattr(sys, "frozen", False)` is True; otherwise uses `__file__`. Reports missing `tkinter` / `pillow` cleanly to `nochi.log` and `MessageBoxW`.
 - **DPI awareness & high-precision timer**: `SetProcessDpiAwareness(2)` + `winmm.timeBeginPeriod(1)` before window creation.
 - **Single-instance guard**: `Local\NochiMutex`, `Local\NochiToggleEvt`.
-- **VSync-locked Top-Center Drop-Down Morph Animation**:
-  - `ANIM_STYLES` registry (`fluid_spring`, `prom_silk`, `m3_expressive`, `hyper_crisp`) driven by `_run_morph_loop` locked to `dwmapi.DwmFlush()`.
-  - On Win11 (`is_win11() == True`): uses `_DWM_PANEL_R = 8` and `_DWM_TOP_HIDE = 8` with `apply_win11_dwm` for native anti-aliased rounded bottom corners tucked flush against `rcMonitor.top`.
-  - On Win10 (`is_win11() == False`): sets `_panel_top_inset = 0` and falls back to `apply_top_flush_region(..., bottom_radius=12, set_dwm=False)`.
-- **Expanded Dynamic Island UI Layout** (`panel_w` default `560`, min `480`, max `900`):
-  - Top Header Bar (camera dot + live `HH:MM`, `DN/UP` network speed, `CFG`, `PIN`, `^` collapse).
-  - Collapsible 8-row `CFG` drawer (`SETTINGS` header with `Quit App`):
+- **VSync-locked Floating Dynamic Island Morph & Pop-Out Spring Morph**:
+  - `ANIM_STYLES` registry (`fluid_spring`, `prom_silk`, `m3_expressive`, `hyper_crisp`) driven by `_run_morph_loop` locked to `dwmapi.DwmFlush()`, floating at `y = rcMonitor.top + _ISLAND_TOP_GAP` (`_ISLAND_TOP_GAP = 8`, `_panel_top_inset = 0`).
+  - During expand/collapse and `_switch_tab` Pop-Out Spring Morph: clips with `apply_island_region(...)` (all 4 corners rounded).
+  - At rest on Win11 (`is_win11() == True`): releases region (`SetWindowRgn(hwnd, 0, True)`) and applies `apply_win11_dwm(..., rounded=True, corner_pref=2)` for native anti-aliased 4-corner rounding.
+  - At rest on Win10 (`is_win11() == False`): applies `apply_island_region(..., radius=14, redraw=True)`.
+- **Expanded Floating Dynamic Island 3-Tab Layout** (`panel_w` default `560`, min `480`, max `900`, `active_tab` in `("media", "home", "cfg")`, `_settings_open` property compatibility):
+  - Fixed Top Header Bar (`MEDIA`/`MED` toggle when `show_media` is True, `DN/UP` network speed, `<` and `>` tab-cycle buttons flanking the clean center clock pill `HH:MM` with no camera dot returning to `HOME`, tab indicator dots, `CFG`, `PIN`, `^` collapse).
+  - `MEDIA` tab (`_render_media_page`): `MULTIMEDIA` Now Playing card (64x64 rounded album art / vinyl placeholder, track metadata, multi-session switcher, seekable timeline bar, `prev`/`play-pause`/`next` vector controls) + `MASTER VOLUME` card (mute toggle + Core Audio volume slider).
+  - `CFG` tab (`_render_cfg_page`, `SETTINGS` header with `Quit App`, separated from `HOME`):
     1. `SYSTEM`: `Displays: All/Primary`, `Hover: ON/OFF`, `Startup: ON/OFF`
     2. `WIDTH`: `Compact (500)`, `Standard (560)`, `Wide (760)`
     3. `THEME`: `OLED`, `Mono`, `Ice`, `Mint`
     4. `FONT`: `Cascadia`, `Segoe UI`, `Verdana`, `Arial`
     5. `MOTION`: `Spring`, `Silk`, `Emphasized`, `Crisp`
     6. `DEV POLL`: `Auto` (`0`), `60s`, `300s`, `600s`
-    7. `MODULES`: `Quota: Auto/ON/OFF`, `Agents: Auto/ON/OFF`, `Pass: ON/OFF`
+    7. `MODULES`: `Quota: Auto/ON/OFF`, `Agents: Auto/ON/OFF`, `Pass: ON/OFF`, `Media: ON/OFF`
     8. `OPACITY`: slider (60% - 100%)
-  - Section 1 `SYSTEM`: CPU / RAM / C: supersampled rings.
-  - Section 2 `DEVICES`: Peripheral battery strip (`PeripheralBatteryMonitor` + `KeyboardActivityMonitor` + `WM_DEVICECHANGE` / `WM_POWERBROADCAST`).
-  - Section 3 `QUOTA`: Multi-provider quota cards (Antigravity, Codex, Claude Code, `is_starter_pool` combined Starter pool, `BEST` badge, `NEW` badge, `SYNC` trigger, scrollable viewport). Hidden automatically when `show_quota == "auto"` and no accounts are discovered.
-  - Section 4 `PASS`: Proton password generator (`12`/`16`/`20`, `GEN`, 3 history slots, clipboard copy). Controlled by `show_pass`.
-  - Section 5 `AGENTS`: Collapsible/scrollable session monitor (`RUN`/`DONE`/`WAIT`/`IDLE`). Hidden automatically when `show_agents == "auto"` and `has_any_agent_sources()` is False (or `auto_hide` applies).
+  - Center `HOME` tab (`_render_home_page`):
+    - Section 1 `SYSTEM`: CPU / RAM / C: supersampled rings.
+    - Section 2 `DEVICES`: Peripheral battery strip (`PeripheralBatteryMonitor` + `KeyboardActivityMonitor` + `WM_DEVICECHANGE` / `WM_POWERBROADCAST`).
+    - Section 3 `QUOTA`: Multi-provider quota cards (Antigravity, Codex, Claude Code, `is_starter_pool` combined Starter pool, `BEST` badge, `NEW` badge, `SYNC` trigger, scrollable viewport). Hidden automatically when `show_quota == "auto"` and no accounts are discovered.
+    - Section 4 `PASS`: Proton password generator (`12`/`16`/`20`, `GEN`, 3 history slots, clipboard copy). Controlled by `show_pass`.
+    - Section 5 `AGENTS`: Collapsible/scrollable session monitor (`RUN`/`DONE`/`WAIT`/`IDLE`). Hidden automatically when `show_agents == "auto"` and `has_any_agent_sources()` is False (or `auto_hide` applies).
+  - `Esc` behavior: returns from `media`/`cfg` to `home`; collapses panel when already on `home`.
 - **Dual Global Hotkeys**: `Alt+Shift+N` (primary) and `Alt+\`` (secondary).
 - **Outside-click auto-dismiss & System Tray**: Physical cursor outside-click dismissal when unpinned, plus `pystray` menu (`Toggle (Alt+Shift+N)`, `Generate Password`, `Sync Quota`, `Rescan Devices`, `Start with Windows`, `Quit`).
 
@@ -155,4 +164,4 @@ Main application entry point combining `nochi_monitors.py` and `nochi_ui.py`.
 - `launch_nochi.bat`: `DisableDelayedExpansion` safe directory resolution (`APP_DIR`), priority chain `Nochi.exe` -> `dist\Nochi.exe` -> `.venv\Scripts\pythonw.exe` -> system Python (`:check_py` subroutine without pipe subshell) -> fallback to `install_nochi.bat`.
 - `build_exe.bat`: Builds standalone single-file `dist\Nochi.exe` via PyInstaller (`"pyinstaller>=6.0.0"`).
 - `uninstall_nochi.bat`: Stops only Nochi processes belonging to the current install directory (`%~dp0`), removes `HKCU\...\Run` entries, Startup/Desktop/Start Menu shortcuts, and `.venv\`, preserving `nochi_config.json` and `nochi_oauth.json`.
-- `verify_nochi.py`: Automated verification suite covering `py_compile`, `NON_ASCII == 0`, `launch_nochi.bat` checks, `ARCHITECTURE.md` symbol contracts, singleton mutex/event isolation, 64-bit Win32 hotkey prototypes, autostart command resolution, headless `NochiApp` lifecycle, and universal standalone / Win10 fallback / 4-clock quota / installer checks.
+- `verify_nochi.py`: Automated verification suite (170 checks) covering `py_compile`, `NON_ASCII == 0`, `launch_nochi.bat` checks, `ARCHITECTURE.md` symbol contracts, singleton mutex/event isolation, 64-bit Win32 hotkey prototypes, autostart command resolution, headless `NochiApp` lifecycle, universal standalone / Win10 `apply_island_region` fallback / 4-clock quota / installer / security checks, and Floating Dynamic Island + Pop-Out Spring Morph + multimedia + `<` `>` cycle buttons regression (`8.42`).

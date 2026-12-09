@@ -20,7 +20,7 @@ jobs:
           python-version: "3.12"
 
       - name: Compile Python sources
-        run: python -m py_compile nochi.pyw nochi_monitors.py nochi_ui.py verify_nochi.py
+        run: python -m py_compile nochi.pyw nochi_monitors.py nochi_ui.py nochi_media_ext.py verify_nochi.py test_media_ext.py
 
       - name: Enforce NON_ASCII == 0 on code and scripts
         shell: pwsh
@@ -71,6 +71,7 @@ jobs:
               'theme', 'font', 'opacity', 'hover_open', 'all_monitors',
               'pinned', 'panel_w', 'autostart', 'auto_hide', 'anim_style',
               'batt_poll_sec', 'show_quota', 'show_agents', 'show_pass',
+              'show_media',
           }
           assert set(cfg.keys()) == expected_keys, f'Key mismatch: {set(cfg.keys()) ^ expected_keys}'
           print('[PASS] Example JSON configs validated')

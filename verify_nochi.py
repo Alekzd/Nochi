@@ -414,24 +414,25 @@ def _run_lifecycle():
             _lifecycle_msg = "; ".join(exc_log)
             return
 
-        # --- Verify NochiBarManager builds windows at y = mon["monitor"][1] ---
+        # --- Verify NochiBarManager builds windows at y = mon["monitor"][1] + _ISLAND_TOP_GAP ---
         try:
             mons_full = _nui.get_all_monitors_full()
             nochi_ok = True
             for mon in mons_full:
                 mt = mon["monitor"][1]  # monitor top
                 ml, _, mr, _ = mon["monitor"][0], mon["monitor"][1], mon["monitor"][2], mon["monitor"][3]
-                # get_nochi_rect should return y == mt
+                # get_nochi_rect should return y == mt + _ISLAND_TOP_GAP
+                expected_y = mt + _nui._ISLAND_TOP_GAP
                 nx, ny, nw, nh = app.nochi_mgr.get_nochi_rect(mon)
-                if ny != mt:
+                if ny != expected_y:
                     nochi_ok = False
-                    exc_log.append("nochi y=%d != monitor top=%d" % (ny, mt))
+                    exc_log.append("nochi y=%d != expected=%d" % (ny, expected_y))
                 # Horizontal center: x should equal ml + (mr-ml-nw)//2
                 expected_x = ml + (mr - ml - nw) // 2
                 if nx != expected_x:
                     nochi_ok = False
                     exc_log.append("nochi x=%d != expected=%d" % (nx, expected_x))
-            report("nochi_mgr: windows at y=mon['monitor'][1] centered", nochi_ok,
+            report("nochi_mgr: windows at y=mon['monitor'][1]+_ISLAND_TOP_GAP centered", nochi_ok,
                    "; ".join(exc_log) if exc_log else "")
         except Exception:
             report("nochi_mgr position check", False, traceback.format_exc()[:200])
@@ -752,10 +753,42 @@ try:
         and any(d.get("id") == "hid_kb:320f:5088" for d in _devs_dedup)
     )
     _act_all_ok = (_devs_inactive == [] and _akko_ok and _gmk_ok and _bt_wins_ok)
+
+    # HyperWork Silentium 2.4G mouse activity card & BLE deduplication
+    _pbm_act._has_silentium_24g = True
+    _pbm_act._poll_bluetooth = lambda: []
+    _pbm_act._kb_act.mark_active("vid_25a7&pid_fa61")
+    _devs_sil = _pbm_act.poll()
+    _by_id_sil = {d.get("id"): d for d in _devs_sil}
+    _sil_ok = (
+        "hid_mouse:25a7:fa61" in _by_id_sil
+        and _by_id_sil["hid_mouse:25a7:fa61"].get("name") == "Silentium"
+        and _by_id_sil["hid_mouse:25a7:fa61"].get("level") is None
+        and _by_id_sil["hid_mouse:25a7:fa61"].get("telemetry") == "activity"
+        and _by_id_sil["hid_mouse:25a7:fa61"].get("transport") == "2.4G"
+        and _mon._short_device_name("HyperWork Silentium") == "Silentium"
+        and _mon._short_device_name("HPW-MS1") == "Silentium"
+    )
+    _pbm_act._poll_bluetooth = lambda: [
+        {
+            "id": "bt:sil_test",
+            "name": "Silentium",
+            "full_name": "HyperWork Silentium",
+            "level": 88,
+            "charging": False,
+            "connected": True,
+            "transport": "BLE",
+            "priority": 1,
+        }
+    ]
+    _devs_sil_bt = _pbm_act.poll()
+    _sil_cards = [d for d in _devs_sil_bt if d.get("name") == "Silentium"]
+    _sil_bt_wins = (len(_sil_cards) == 1 and _sil_cards[0].get("level") == 88 and _sil_cards[0].get("transport") == "BLE")
+    _act_all_ok = _act_all_ok and _sil_ok and _sil_bt_wins
     report(
         "Akko 2.4G & GMK81 activity cards, BT deduplication, zero phantom inactive",
         _act_all_ok,
-        "" if _act_all_ok else f"inact={_devs_inactive!r} akko={_akko_ok} gmk={_gmk_ok} btwin={_bt_wins_ok}",
+        "" if _act_all_ok else f"inact={_devs_inactive!r} akko={_akko_ok} gmk={_gmk_ok} btwin={_bt_wins_ok} sil={_sil_ok} silbt={_sil_bt_wins}",
     )
 except Exception as e:
     report("Akko 2.4G & GMK81 activity cards, BT deduplication, zero phantom inactive", False, str(e))
@@ -829,8 +862,8 @@ try:
         and getattr(_mod3, "_VALID_BATT_POLL_SECS", None) == (0, 60, 300, 600)
     )
     _ui_src_ok = (
-        'text="DEV POLL"' in app_src
-        and "cfg_h = 212" in app_src
+        '"Device Poll"' in app_src
+        and '"PREFERENCES"' in app_src
         and '"SCAN"' in app_src
         and '"Rescan Devices"' in app_src
         and "WM_DEVICECHANGE" in app_src
@@ -2481,10 +2514,15 @@ try:
 
     def _check_aa_rgba(_img, _w, _h, _br):
         _px = _img.load()
-        _corner_zero = (_px[0, _h - 1][3] == 0 and _px[_w - 1, _h - 1][3] == 0)
+        _corner_zero = (
+            _px[0, 0][3] == 0
+            and _px[_w - 1, 0][3] == 0
+            and _px[0, _h - 1][3] == 0
+            and _px[_w - 1, _h - 1][3] == 0
+        )
         _center_opaque = (_px[_w // 2, _h // 2][3] == 255)
         _semi_alphas = 0
-        for _yy in range(_h - _br, _h):
+        for _yy in list(range(0, _br)) + list(range(_h - _br, _h)):
             for _xx in list(range(0, _br + 2)) + list(range(_w - _br - 2, _w)):
                 _aa = _px[_xx, _yy][3]
                 if 0 < _aa < 255:
@@ -2562,8 +2600,8 @@ try:
     finally:
         _root_833.destroy()
 
-    # E) _panel: expand_from_nochi -> GetWindowRgn == 0, DwmGetWindowAttribute(33) == 2,
-    #    _panel_top_inset == 8, _hitboxes and rendered items at y >= _panel_top_inset
+    # E) _panel: Floating Dynamic Island -> GetWindowRgn == 0, DwmGetWindowAttribute(33) == 2 (Win11),
+    #    _panel_top_inset == 0, win_y == mt + _ISLAND_TOP_GAP, _hitboxes and rendered items at y >= 0
     _panel_ok = False
     _panel_detail = ""
     _mod_833 = _load_app_module_headless("_agy_app_test_833")
@@ -2585,6 +2623,9 @@ try:
         _p_rgn = _get_rgn_code(_phwnd)
         _p_hr, _p_corner = _get_dwm_corner(_phwnd)
         _p_inset = _app_833._panel_top_inset
+        _p_rect = _nui.get_hwnd_rect(_phwnd)
+        _exp_win_y = _mon_p["monitor"][1] + _nui._ISLAND_TOP_GAP
+        _win_y_ok = (_p_rect is not None) and (_p_rect[1] == _exp_win_y)
         _hb_ok = bool(_app_833._hitboxes) and all(hb[1] >= _p_inset for hb in _app_833._hitboxes)
         _item_ys = []
         for _iid in _app_833.canvas.find_all():
@@ -2598,11 +2639,14 @@ try:
         _render_y_ok = bool(_item_ys) and all(yy >= _p_inset for yy in _item_ys)
         _app_833.collapse_to_nochi()
         _, _c_corner = _get_dwm_corner(_phwnd)
-        _collapse_ok = (not _app_833._is_open) and (_c_corner == 1) and (_get_rgn_code(_phwnd) == 0)
+        _is_w11_833 = _nui.is_win11()
+        _dwm_open_ok = (_p_hr == 0 and _p_corner == 2) if _is_w11_833 else True
+        _collapse_ok = (not _app_833._is_open) and ((_c_corner == 1) if _is_w11_833 else True) and (_get_rgn_code(_phwnd) == 0)
         _panel_ok = (
-            (_p_rgn == 0)
-            and (_p_hr == 0 and _p_corner == 2)
-            and (_p_inset == 8)
+            (_p_rgn == 0 if _is_w11_833 else True)
+            and _dwm_open_ok
+            and (_p_inset == 0)
+            and _win_y_ok
             and _hb_ok
             and _render_y_ok
             and _collapse_ok
@@ -2610,6 +2654,7 @@ try:
         if not _panel_ok:
             _panel_detail = (
                 f"rgn={_p_rgn} hr={_p_hr} corner={_p_corner} inset={_p_inset} "
+                f"wy={_p_rect[1] if _p_rect else None}!={_exp_win_y} "
                 f"hb={_hb_ok} ren_y={_render_y_ok} col={_collapse_ok}(cc={_c_corner})"
             )
     finally:
@@ -2743,7 +2788,7 @@ try:
                         for _iid in _c835.find_all()
                         if _c835.type(_iid) == "text"
                     ]
-                    _left_lbls = {"SYSTEM", "WIDTH", "THEME", "FONT", "MOTION", "DEV POLL", "OPACITY"}
+                    _left_lbls = {"SYSTEM", "WIDTH", "THEME", "FONT", "MOTION", "DEV POLL", "MODULES", "OPACITY"}
                     for _iid, _txt, _bb, _co in _texts_835:
                         if _txt in _left_lbls or _txt.endswith("ms"):
                             if _bb and _bb[2] >= _seg_x1:
@@ -2754,8 +2799,6 @@ try:
                         if _txt == f"{int(round(_op * 100))}%" and _bb and _app_835._slider_box:
                             if _bb[0] <= _app_835._slider_box[2] + 7:
                                 _issues_835.append(f"opacity_right_touch({_fn},{_W},{_op}): {_bb[0]}<={_app_835._slider_box[2] + 7}")
-                        if _txt == "100":
-                            _issues_835.append(f"text_100_drawn({_fn},{_W})")
                     for _hx1, _hy1, _hx2, _hy2, _act in _app_835._hitboxes:
                         if _hx2 - _hx1 > 220:
                             continue
@@ -2764,8 +2807,19 @@ try:
                                 if _bb[0] < _hx1 + 2 or _bb[2] > _hx2 - 2:
                                     _issues_835.append(f"btn_clip({_fn},{_W},{_txt}): {_bb} vs ({_hx1},{_hx2})")
                     if _W == 500 and _fn == "Verdana":
+                        # CFG is a dedicated slide tab; verify HOME rings/QUOTA/DEVICES on HOME tab
+                        _app_835._settings_open = False
+                        _app_835._render()
+                        _texts_home_835 = [
+                            (_iid, _c835.itemcget(_iid, "text"), _c835.bbox(_iid), _c835.coords(_iid))
+                            for _iid in _c835.find_all()
+                            if _c835.type(_iid) == "text"
+                        ]
+                        for _iid, _txt, _bb, _co in _texts_home_835:
+                            if _txt == "100":
+                                _issues_835.append(f"text_100_drawn({_fn},{_W})")
                         _by_y = {}
-                        for _iid, _txt, _bb, _co in _texts_835:
+                        for _iid, _txt, _bb, _co in _texts_home_835:
                             if _txt in ("AGY-W", "AGY-D", "CLD-W", "CLD-D", "6d23h", "4h59m", "5d15h") and _bb:
                                 _by_y.setdefault(round(_co[1]), []).append((_txt, _bb))
                         for _ry, _items in _by_y.items():
@@ -2773,11 +2827,11 @@ try:
                             for _a, _b in zip(_items, _items[1:]):
                                 if _a[1][2] >= _b[1][0]:
                                     _issues_835.append(f"quota_overlap(y={_ry}): {_a} vs {_b}")
-                        _seen_vals = {_txt for _, _txt, _, _ in _texts_835}
+                        _seen_vals = {_txt for _, _txt, _, _ in _texts_home_835}
                         if "98" not in _seen_vals or "61" not in _seen_vals:
                             _issues_835.append(f"missing_ring_digits: {_seen_vals}")
-                        _best_bb = [ _bb for _, _txt, _bb, _ in _texts_835 if "BEST" in _txt and _bb ]
-                        _new_bb = [ _bb for _, _txt, _bb, _ in _texts_835 if _txt == "NEW" and _bb ]
+                        _best_bb = [ _bb for _, _txt, _bb, _ in _texts_home_835 if "BEST" in _txt and _bb ]
+                        _new_bb = [ _bb for _, _txt, _bb, _ in _texts_home_835 if _txt == "NEW" and _bb ]
                         if _best_bb and _new_bb:
                             for _nb in _new_bb:
                                 for _bb2 in _best_bb:
@@ -4126,7 +4180,7 @@ def _verify_universal_and_installer():
         assert "nochi.pyw" not in cmd.lower(), cmd
 
     # 3) Claude logo PhotoImage + _draw_quota_card attaches logo for claudeAgent
-    # 4) Win10 fallback (is_win11=False) -> _panel_top_inset == 0 + apply_top_flush_region(..., bottom_radius=12)
+    # 4) Win10 fallback (is_win11=False) -> _panel_top_inset == 0 + apply_island_region(..., radius=14)
     # 5) Pure-desktop auto-hide + CFG MODULES row non-overlap at W=500, 560, 760 (Cascadia & Verdana, tk scaling=2.0)
     mod = _load_app_module_headless("_agy_app_test_840")
     orig_style = dict(mod.ANIM_STYLES[mod._DEFAULT_ANIM_STYLE])
@@ -4182,24 +4236,19 @@ def _verify_universal_and_installer():
                 ]
                 mod_lbl = [it for it in mod_items if it[0] == "MODULES"]
                 assert len(mod_lbl) == 1, (font_name, width, mod_items)
-                my = mod_lbl[0][2][1]
                 row_btns = [
                     it for it in mod_items
-                    if it[0].startswith(("Quota:", "Agents:", "Pass:"))
-                    and abs(it[2][1] - my) <= 6
+                    if it[0].startswith(("Media:", "Quota:", "Agents:", "Pass:"))
                 ]
-                assert len(row_btns) == 3, (font_name, width, row_btns)
-                seg_x1 = 10 + 10 + 66
-                seg_x2 = width - 10 - 8
-                btn_w = (seg_x2 - seg_x1 - 2 * 4) / 3.0
-                for idx_b, (btxt, bbox, _) in enumerate(sorted(row_btns, key=lambda x: x[2][0])):
-                    bx1 = int(round(seg_x1 + idx_b * (btn_w + 4)))
-                    bx2 = int(seg_x2) if idx_b == 2 else int(round(seg_x1 + idx_b * (btn_w + 4) + btn_w))
-                    assert bbox[0] >= bx1 + 1 and bbox[2] <= bx2 - 1, (font_name, width, btxt, bbox, (bx1, bx2))
-                for idx_a in range(len(row_btns) - 1):
-                    b1 = sorted(row_btns, key=lambda x: x[2][0])[idx_a][1]
-                    b2 = sorted(row_btns, key=lambda x: x[2][0])[idx_a + 1][1]
-                    assert b1[2] < b2[0], (font_name, width, b1, b2)
+                assert len(row_btns) == 4, (font_name, width, row_btns)
+                # Verify 2x2 MODULES grid has zero overlapping text bboxes
+                for i_a in range(len(row_btns)):
+                    for i_b in range(i_a + 1, len(row_btns)):
+                        b1 = row_btns[i_a][1]
+                        b2 = row_btns[i_b][1]
+                        ov_x = not (b1[2] < b2[0] or b2[2] < b1[0])
+                        ov_y = not (b1[3] < b2[1] or b2[3] < b1[1])
+                        assert not (ov_x and ov_y), (font_name, width, row_btns[i_a], row_btns[i_b])
 
         # Win10 fallback (is_win11=False)
         mod.ANIM_STYLES[mod._DEFAULT_ANIM_STYLE] = {
@@ -4211,12 +4260,12 @@ def _verify_universal_and_installer():
         app.pinned = True
         mon_p = {"monitor": (0, 0, 1920, 1080), "work": (0, 0, 1920, 1040), "is_primary": True}
         with patch.object(mod, "is_win11", return_value=False), \
-             patch.object(mod, "apply_top_flush_region", wraps=mod.apply_top_flush_region) as rgn_spy:
+             patch.object(mod, "apply_island_region", wraps=mod.apply_island_region) as rgn_spy:
             app.expand_from_nochi(mon_p, engaged=True)
             assert app._panel_top_inset == 0, app._panel_top_inset
             assert any(
-                call.kwargs.get("bottom_radius") == 12
-                or (len(call.args) >= 4 and call.args[3] == 12)
+                call.kwargs.get("radius") == 14
+                or (len(call.args) >= 4 and call.args[3] == 14)
                 for call in rgn_spy.call_args_list
             ), rgn_spy.call_args_list
             app.collapse_to_nochi()
@@ -4456,8 +4505,9 @@ def _verify_security_and_oss_hardening():
         "theme", "font", "opacity", "hover_open", "all_monitors",
         "pinned", "panel_w", "autostart", "auto_hide", "anim_style",
         "batt_poll_sec", "show_quota", "show_agents", "show_pass",
+        "show_media",
     }
-    assert len(cfg_ex) == 14 and set(cfg_ex.keys()) == expected_cfg_keys, cfg_ex
+    assert len(cfg_ex) == 15 and set(cfg_ex.keys()) == expected_cfg_keys, cfg_ex
 
     ci_txt = (root_dir / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "verify_nochi.py" in ci_txt and "NON_ASCII" in ci_txt and "setup_nochi.ps1" in ci_txt
@@ -4479,6 +4529,561 @@ try:
     report("8.41 Security & OSS hardening regression (H-02, M-02/03/04/06, L-01/03, Supply-Chain)", True)
 except Exception as e:
     report("8.41 Security & OSS hardening regression (H-02, M-02/03/04/06, L-01/03, Supply-Chain)", False, repr(e))
+
+
+# 8.42 Dynamic Island + Pop-Out Spring Morph + Multimedia + < > Cycle Buttons
+def _verify_method_a_3tab_and_multimedia():
+    import ctypes
+    from ctypes import wintypes
+    import inspect
+    import io
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+    from PIL import Image
+
+    _u32_842 = ctypes.windll.user32
+    _gdi_842 = ctypes.windll.gdi32
+    _dwm_842 = ctypes.windll.dwmapi
+    _gdi_842.CreateRectRgn.argtypes = [ctypes.c_int] * 4
+    _gdi_842.CreateRectRgn.restype = wintypes.HRGN
+    _u32_842.GetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN]
+    _u32_842.GetWindowRgn.restype = ctypes.c_int
+    _dwm_842.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    _dwm_842.DwmGetWindowAttribute.restype = ctypes.c_long
+
+    def _get_rgn_842(_hwnd):
+        _tmp = _gdi_842.CreateRectRgn(0, 0, 1, 1)
+        try:
+            return int(_u32_842.GetWindowRgn(_hwnd, _tmp))
+        finally:
+            if _tmp:
+                _gdi_842.DeleteObject(_tmp)
+
+    def _get_dwm_842(_hwnd):
+        _val = ctypes.c_int(-1)
+        _hr = _dwm_842.DwmGetWindowAttribute(_hwnd, 33, ctypes.byref(_val), ctypes.sizeof(_val))
+        return _hr, int(_val.value)
+
+    # --- Part A: MediaMonitor (nochi_monitors.py) ---
+    expected_media_keys = {
+        "has_media", "smtc_available", "status", "title", "artist", "album",
+        "app_name", "position_sec", "duration_sec", "can_seek",
+        "thumbnail_bytes", "thumbnail_key", "session_index", "session_count",
+        "sessions", "session_items", "recent_tracks", "vol", "muted", "vol_available",
+        "is_live", "bridge_connected", "bridge_source", "queue", "app_volumes",
+    }
+    assert len(expected_media_keys) == 25
+
+    # Live smoke poll() + clean stop()
+    live_mm = _mon.MediaMonitor()
+    try:
+        live_res = live_mm.poll()
+        assert isinstance(live_res, dict) and set(live_res.keys()) == expected_media_keys, (
+            set(live_res.keys()) ^ expected_media_keys
+        )
+        assert isinstance(live_res["smtc_available"], bool), live_res["smtc_available"]
+        assert isinstance(live_res["vol_available"], bool), live_res["vol_available"]
+    finally:
+        live_mm.stop()
+
+    # Build a valid real PNG payload for thumbnail & album art tests
+    png_buf = io.BytesIO()
+    Image.new("RGBA", (32, 24), (34, 197, 94, 255)).save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    class _FakeControls:
+        def __init__(self, can_seek):
+            self.is_playback_position_enabled = can_seek
+
+    class _FakePlaybackInfo:
+        def __init__(self, pb_status, can_seek=True):
+            self.playback_status = pb_status
+            self.playback_rate = 1.0
+            self.controls = _FakeControls(can_seek)
+
+    class _FakeTimeline:
+        def __init__(self, start_s, end_s, pos_s):
+            self.start_time = timedelta(seconds=start_s)
+            self.end_time = timedelta(seconds=end_s)
+            self.position = timedelta(seconds=pos_s)
+            self.last_updated_time = datetime.now(timezone.utc)
+
+    class _FakeProps:
+        def __init__(self, title, artist, album, thumb_ref):
+            self.title = title
+            self.artist = artist
+            self.album_title = album
+            self.thumbnail = thumb_ref
+
+    class _FakeSession:
+        def __init__(self, app_id, title, artist, album, pb_status, dur_s, pos_s, thumb_ref):
+            self.source_app_user_model_id = app_id
+            self._props = _FakeProps(title, artist, album, thumb_ref)
+            self._pb = _FakePlaybackInfo(pb_status, can_seek=True)
+            self._tl = _FakeTimeline(0, dur_s, pos_s)
+            self.seek_ticks = []
+
+        def get_playback_info(self):
+            return self._pb
+
+        def get_timeline_properties(self):
+            return self._tl
+
+        async def try_get_media_properties_async(self):
+            return self._props
+
+        async def try_change_playback_position_async(self, ticks):
+            self.seek_ticks.append(int(ticks))
+            return True
+
+    s0 = _FakeSession(
+        "Spotify.exe", "Midnight City", "M83", "Hurry Up", 4, 240.0, 60.0, object()
+    )
+    s1 = _FakeSession(
+        "chrome.exe", "Lofi Beats", "ChilledCow", "", 5, 180.0, 30.0, object()
+    )
+
+    class _FakeMgr:
+        def get_sessions(self):
+            return [s0, s1]
+
+        def get_current_session(self):
+            return s0
+
+    class _FakeGSMTCSM:
+        @staticmethod
+        async def request_async():
+            return _FakeMgr()
+
+    thumb_reads = []
+
+    async def _fake_read_thumb(ref):
+        thumb_reads.append(ref)
+        return png_bytes
+
+    with patch.object(_mon, "_load_winrt_smtc", return_value=True), \
+         patch.object(_mon, "_WINRT_GSMTCSM", _FakeGSMTCSM), \
+         patch.object(_mon, "_read_smtc_thumbnail_async", side_effect=_fake_read_thumb), \
+         patch.object(_mon.MediaMonitor, "get_volume", return_value=(0.72, False, True)):
+        mm = _mon.MediaMonitor()
+        saved_loop = None
+        saved_thread = None
+        try:
+            d1 = mm.poll()
+            assert set(d1.keys()) == expected_media_keys, set(d1.keys()) ^ expected_media_keys
+            assert d1["has_media"] is True and d1["status"] == "playing", d1
+            assert d1["title"] == "Midnight City" and d1["artist"] == "M83", d1
+            assert d1["app_name"] == "Spotify" and d1["session_count"] == 2 and d1["session_index"] == 0, d1
+            assert d1["can_seek"] is True and d1["vol_available"] is True and abs(d1["vol"] - 0.72) < 1e-6, d1
+            assert d1["thumbnail_bytes"] == png_bytes and d1["thumbnail_key"] == "Spotify|Midnight City|M83", d1
+            assert len(thumb_reads) == 1, len(thumb_reads)
+
+            # Second poll hits thumbnail_key cache without re-reading WinRT stream
+            d2 = mm.poll()
+            assert d2["thumbnail_bytes"] == png_bytes and len(thumb_reads) == 1, len(thumb_reads)
+
+            # seek_fraction sends exact 100ns ticks for 50% of 240s = 120s
+            assert mm.seek_fraction(0.5) is True
+            assert len(s0.seek_ticks) == 1 and s0.seek_ticks[0] == 120 * 10_000_000, s0.seek_ticks
+
+            # cycle_session switches from session 0 -> session 1 -> wraps to 0
+            idx_next = mm.cycle_session(1)
+            assert idx_next == 1, idx_next
+            d3 = mm.poll()
+            assert d3["session_index"] == 1 and d3["title"] == "Lofi Beats" and d3["status"] == "paused", d3
+            idx_wrap = mm.cycle_session(1)
+            assert idx_wrap == 0, idx_wrap
+
+            saved_loop = mm._loop
+            saved_thread = mm._loop_thread
+            assert saved_loop is not None and saved_thread is not None and saved_thread.is_alive()
+        finally:
+            mm.stop()
+        assert mm._loop is None and mm._loop_thread is None
+        if saved_thread is not None:
+            assert not saved_thread.is_alive(), "MediaMonitor loop thread still alive after stop()"
+        if saved_loop is not None:
+            assert saved_loop.is_closed(), "MediaMonitor event loop not closed after stop()"
+
+    # --- Part B: nochi_ui.py media visuals + NochiBarManager ---
+    mod = _load_app_module_headless("_agy_app_test_842")
+    app = mod.NochiApp(toggle_evt=None)
+    try:
+        # get_album_art_photo: real PNG, None placeholder, corrupt bytes fallback, LRU <= 32
+        ph_real = _nui.get_album_art_photo(png_bytes, "track-real", size=56, radius=8)
+        assert ph_real is not None and ph_real.width() == 56 and ph_real.height() == 56
+        ph_none = _nui.get_album_art_photo(None, "track-none", size=56, radius=8)
+        assert ph_none is not None and ph_none.width() == 56 and ph_none.height() == 56
+        ph_bad = _nui.get_album_art_photo(b"not-a-png", "track-bad", size=56, radius=8)
+        assert ph_bad is not None and ph_bad.width() == 56 and ph_bad.height() == 56
+        for i_lru in range(40):
+            _nui.get_album_art_photo(None, f"lru-key-{i_lru}", size=40, radius=6)
+        assert len(_nui._ALBUM_ART_CACHE) <= 32, len(_nui._ALBUM_ART_CACHE)
+
+        # get_media_glyph_photo: all 7 kinds
+        for gkind in ("prev", "next", "play", "pause", "vol", "mute", "media"):
+            gph = _nui.get_media_glyph_photo(gkind, 16, "#e4e4e7", "#131319")
+            assert gph is not None and gph.width() == 16 and gph.height() == 16, (gkind, gph)
+
+        # render_nochi_bar_rgba(..., media_playing=True) draws EQ bars with clean outer alpha
+        im_idle = _nui.render_nochi_bar_rgba(
+            256, 32, 15, "#050508", "#262632", False,
+            "Cascadia Mono", "Segoe UI",
+            "#4ade80", 0.0, "18%", "#a1a1aa",
+            "12:34", "#f4f4f5",
+            [(232, "#71717a", 0.0)],
+            media_playing=False, media_phase=0, media_col="#4ade80",
+        )
+        im_play_a = _nui.render_nochi_bar_rgba(
+            256, 32, 15, "#050508", "#262632", False,
+            "Cascadia Mono", "Segoe UI",
+            "#4ade80", 0.0, "18%", "#a1a1aa",
+            "12:34", "#f4f4f5",
+            [(232, "#71717a", 0.0)],
+            media_playing=True, media_phase=1, media_col="#4ade80",
+        )
+        im_play_b = _nui.render_nochi_bar_rgba(
+            256, 32, 15, "#050508", "#262632", False,
+            "Cascadia Mono", "Segoe UI",
+            "#4ade80", 0.0, "18%", "#a1a1aa",
+            "12:34", "#f4f4f5",
+            [(232, "#71717a", 0.0)],
+            media_playing=True, media_phase=5, media_col="#4ade80",
+        )
+        assert im_play_a.size == (256, 32) and im_play_a.mode == "RGBA"
+        assert im_play_a.getpixel((0, 0))[3] == 0 and im_play_a.getpixel((255, 0))[3] == 0
+        assert im_play_a.getpixel((0, 31))[3] == 0 and im_play_a.getpixel((255, 31))[3] == 0
+        assert im_play_a.tobytes() != im_idle.tobytes(), "EQ bars missing when media_playing=True"
+        assert im_play_a.tobytes() != im_play_b.tobytes(), "EQ bars did not animate across media_phase"
+
+        # (a1) Collapsed bar has no cam_dot next to the clock
+        bar_src = inspect.getsource(_nui.render_nochi_bar_rgba)
+        nw_draw_src = inspect.getsource(_nui._NochiWindow._draw)
+        assert "cam_dot" not in bar_src and "cam_dot" not in nw_draw_src and "get_dot_photo" not in nw_draw_src
+        im_no_cam = _nui.render_nochi_bar_rgba(
+            256, 28, 14, "#050508", "#262632", False,
+            "Cascadia Mono", "Segoe UI",
+            "#4ade80", 0.0, "", "#a1a1aa",
+            "", "#f4f4f5", (),
+            media_playing=False, media_phase=0, media_col="#4ade80",
+        )
+        px_nc = im_no_cam.load()
+        for yy_nc in range(7, 21):
+            for xx_nc in range(96, 160):
+                assert px_nc[xx_nc, yy_nc][:3] == (5, 5, 8), (
+                    f"unexpected non-bg pixel in collapsed clock zone at ({xx_nc},{yy_nc}): {px_nc[xx_nc, yy_nc]}"
+                )
+
+        # NochiBarManager.update_data(..., media_playing=True)
+        app.nochi_mgr.update_data(
+            {"cpu": 22.0}, {"run": 0, "done": 0, "wait": 0, "idle": 0}, [], 3,
+            media_playing=True,
+        )
+        assert app.nochi_mgr._media_playing is True
+
+        # --- Part C: nochi.pyw Floating Dynamic Island + Pop-Out Spring Morph + < > Cycle ---
+        def _all_texts():
+            return [
+                app.canvas.itemcget(i, "text")
+                for i in app.canvas.find_all()
+                if app.canvas.type(i) == "text"
+            ]
+
+        orig_style_842 = dict(mod.ANIM_STYLES[mod._DEFAULT_ANIM_STYLE])
+        try:
+            mod.ANIM_STYLES[mod._DEFAULT_ANIM_STYLE] = {
+                **orig_style_842,
+                "expand_dur": 0.0,
+                "collapse_dur": 0.0,
+            }
+            app.anim_style = mod._DEFAULT_ANIM_STYLE
+            app.pinned = True
+            app.show_media = True
+            app.show_pass = True
+            app.panel_w = app._canvas_w = 560
+            app.quota_results = [{
+                "slot_num": 1, "short_label": "agy1", "email": "t@e.c",
+                "gem_w": 0.9, "gem_rst": "5d", "gem_5h": 0.8, "gem_5h_rst": "4h",
+                "cl_w": 0.7, "cl_rst": "4d", "cl_5h": 0.6, "cl_5h_rst": "3h",
+            }]
+            mon_842 = {"monitor": (0, 0, 1920, 1080), "work": (0, 0, 1920, 1040), "is_primary": True}
+            app.expand_from_nochi(mon_842, engaged=True)
+            assert app._is_open is True and app._panel_top_inset == 0, (app._is_open, app._panel_top_inset)
+
+            # Default active_tab == "home" + @property _settings_open pops Right CFG Wing on 1920px monitor
+            assert app.active_tab == "home" and app._settings_open is False
+            app._settings_open = True
+            assert app.active_tab == "home" and app._settings_open is True and app._wing_open["cfg"] is True
+            cfg_wing = app._wings["cfg"]
+            main_x_842 = (1920 - 560) // 2
+            assert cfg_wing.visible is True
+            assert cfg_wing.x == main_x_842 + 560 + mod._WING_GAP, (cfg_wing.x, main_x_842)
+            assert cfg_wing.y == _nui._ISLAND_TOP_GAP, cfg_wing.y
+            cfg_w_texts = [
+                cfg_wing.canvas.itemcget(i, "text")
+                for i in cfg_wing.canvas.find_all()
+                if cfg_wing.canvas.type(i) == "text"
+            ]
+            assert "SETTINGS" in cfg_w_texts and "MODULES" in cfg_w_texts and "<" in cfg_w_texts, cfg_w_texts
+            home_still_texts = _all_texts()
+            assert "CPU" in home_still_texts and "RAM" in home_still_texts, home_still_texts
+
+            # Simultaneous Left MEDIA Wing pop-out alongside open Right CFG Wing + active media metadata
+            app._media_data = {
+                "has_media": True,
+                "smtc_available": True,
+                "status": "playing",
+                "title": "Midnight City",
+                "artist": "M83",
+                "album": "Hurry Up",
+                "app_name": "Spotify",
+                "position_sec": 60.0,
+                "duration_sec": 240.0,
+                "can_seek": True,
+                "thumbnail_bytes": png_bytes,
+                "thumbnail_key": "Spotify|Midnight City|M83",
+                "session_index": 0,
+                "session_count": 2,
+                "sessions": ["Spotify", "Chrome"],
+                "vol": 0.65,
+                "muted": False,
+                "vol_available": True,
+            }
+            app._toggle_wing("media", animate=False)
+            assert app._wing_open["media"] is True and app._wing_open["cfg"] is True
+            med_wing = app._wings["media"]
+            assert med_wing.visible is True
+            assert med_wing.x == main_x_842 - mod._WING_GAP - med_wing.width, (med_wing.x, main_x_842, med_wing.width)
+            assert med_wing.y == _nui._ISLAND_TOP_GAP, med_wing.y
+            med_w_texts = [
+                med_wing.canvas.itemcget(i, "text")
+                for i in med_wing.canvas.find_all()
+                if med_wing.canvas.type(i) == "text"
+            ]
+            assert "NOW PLAYING" in med_w_texts, med_w_texts
+            assert any(t.startswith("ACTIVE SOURCES") for t in med_w_texts), med_w_texts
+            assert any(t.startswith("RECENTLY PLAYED") for t in med_w_texts), med_w_texts
+            assert med_wing.height >= app._canvas_h and cfg_wing.height >= app._canvas_h, (
+                med_wing.height, cfg_wing.height, app._canvas_h
+            )
+            for _hname in ("_on_wing_click", "_on_wing_drag", "_on_wing_release", "_on_wing_motion"):
+                assert callable(getattr(app, _hname, None)), f"missing {_hname}"
+            assert "PLAYING" in med_w_texts and ">" in med_w_texts, med_w_texts
+            assert any("Midnight City" in t for t in med_w_texts), med_w_texts
+            assert any("(1/2)" in t for t in med_w_texts), med_w_texts
+            assert med_wing.seek_slider_box is not None
+
+            # Auto-dismiss safe zone includes both wings AND the 10px bridge gaps
+            assert app._is_point_in_active_ui(med_wing.x + 20, med_wing.y + 40) is True
+            assert app._is_point_in_active_ui(main_x_842 - 5, med_wing.y + 40) is True
+            assert app._is_point_in_active_ui(cfg_wing.x + 20, cfg_wing.y + 40) is True
+            assert app._is_point_in_active_ui(main_x_842 + 560 + 5, cfg_wing.y + 40) is True
+            assert app._is_point_in_active_ui(10, 900) is False
+
+            # Esc closes open wings first without collapsing Nochi
+            with patch.object(app, "collapse_to_nochi") as col_spy, \
+                 patch.object(app.root, "after", return_value="wing-job"):
+                app._on_escape()
+                assert col_spy.call_count == 0
+            app._close_all_wings_to_home(animate=False)
+            assert app._wing_open == {"media": False, "cfg": False}
+
+            # Verify collapse_to_nochi hides any open wings cleanly
+            app._toggle_wing("cfg", animate=False)
+            assert app._wing_open["cfg"] is True
+            app.collapse_to_nochi()
+            assert app._wing_open == {"media": False, "cfg": False}
+            assert app._wings["cfg"].visible is False and app._wings["media"].visible is False
+            app.expand_from_nochi(mon_842, engaged=True)
+
+            # Narrow monitor fallback: can_pop == False -> falls back to in-panel Pop-Out tab cleanly
+            mon_narrow = {"monitor": (0, 0, 1024, 768), "work": (0, 0, 1024, 728), "is_primary": True}
+            app._active_mon = mon_narrow
+            assert app._wing_geometry("media")["can_pop"] is False
+            assert app._wing_geometry("cfg")["can_pop"] is False
+            pop_steps = []
+
+            def _cap_pop_after(ms, fn=None, *args):
+                if callable(fn):
+                    pop_steps.append(fn)
+                return f"pop-job-{len(pop_steps)}"
+
+            real_pc = mod.time.perf_counter
+            with patch.object(mod, "apply_island_region", wraps=mod.apply_island_region) as pop_rgn_spy, \
+                 patch.object(mod, "apply_win11_dwm", wraps=mod.apply_win11_dwm) as pop_dwm_spy, \
+                 patch.object(app.root, "after", side_effect=_cap_pop_after):
+                app._switch_tab("cfg", animate=True)
+                assert app.active_tab == "cfg", app.active_tab
+                assert app._panel_top_inset == 0, app._panel_top_inset
+                assert app._slide_busy is True
+                assert pop_rgn_spy.call_count >= 1, "apply_island_region not called during pop-out"
+                assert _get_rgn_842(app._panel_hwnd) != 0, "window region not applied during pop-out"
+                assert len(pop_steps) >= 1, "pop-out step not scheduled"
+                t_future = real_pc() + 5.0
+                with patch.object(mod.time, "perf_counter", return_value=t_future):
+                    pop_steps[-1]()
+                assert app._slide_busy is False
+                assert app._panel_top_inset == 0, app._panel_top_inset
+                if _nui.is_win11():
+                    assert _get_rgn_842(app._panel_hwnd) == 0, "window region not released after pop-out"
+                    hr_pop, cr_pop = _get_dwm_842(app._panel_hwnd)
+                    assert hr_pop == 0 and cr_pop == 2, (hr_pop, cr_pop)
+                    assert any(
+                        c.kwargs.get("rounded") is True and c.kwargs.get("corner_pref") == 2
+                        for c in pop_dwm_spy.call_args_list
+                    ), pop_dwm_spy.call_args_list
+                else:
+                    assert any(
+                        c.kwargs.get("radius") == 14 or (len(c.args) >= 4 and c.args[3] == 14)
+                        for c in pop_rgn_spy.call_args_list
+                    ), pop_rgn_spy.call_args_list
+
+            cfg_texts = _all_texts()
+            assert "SETTINGS" in cfg_texts and "MODULES" in cfg_texts, cfg_texts
+            assert not any(t.startswith("QUOTA") for t in cfg_texts), cfg_texts
+            assert "CPU" not in cfg_texts and "RAM" not in cfg_texts and "DEVICES" not in cfg_texts, cfg_texts
+            app._active_mon = mon_842
+            app._switch_tab("home", animate=False)
+            assert app.active_tab == "home"
+
+            # (a2) Header has no cam_dot next to the clock; green pin dot appears only when pinned=True
+            hdr_src = inspect.getsource(mod.NochiApp._render_header)
+            assert "cam_dot" not in hdr_src and "get_dot_photo" not in hdr_src
+            app.pinned = False
+            app._render()
+            hdr_ovals = [i for i in app.canvas.find_withtag("hdr") if app.canvas.type(i) == "oval"]
+            assert hdr_ovals == [], hdr_ovals
+
+            # (b) Option C symmetric header: MEDIA flush left, CFG flush right, no < > or PIN on header
+            app.show_media = True
+            app.sys_data = {"cpu": 18.0, "ram": 42.0, "disk": 55.0, "dn": 12_500_000.0, "up": 4_200_000.0}
+            for w_chk in (500, 560, 760):
+                app.panel_w = app._canvas_w = w_chk
+                app._render()
+                hdr_txt_items = [
+                    (app.canvas.itemcget(i, "text"), app.canvas.bbox(i), app.canvas.coords(i))
+                    for i in app.canvas.find_withtag("hdr")
+                    if app.canvas.type(i) == "text"
+                ]
+                med_lbl_exp = "MED" if w_chk <= 530 else "MEDIA"
+                med_items = [it for it in hdr_txt_items if it[0] == med_lbl_exp]
+                net_items = [it for it in hdr_txt_items if it[0].startswith("\u2193")]
+                cfg_hdr_items = [it for it in hdr_txt_items if it[0] == "CFG"]
+                assert len(med_items) == 1 and len(cfg_hdr_items) == 1, (w_chk, hdr_txt_items)
+                assert len(net_items) == 1, (w_chk, hdr_txt_items)
+                assert not any(it[0] in ("<", ">", "PIN") for it in hdr_txt_items), (w_chk, hdr_txt_items)
+                pill_x1 = w_chk // 2 - 32
+                pill_x2 = pill_x1 + 64
+                net_bb = net_items[0][1]
+                cfg_bb = cfg_hdr_items[0][1]
+                assert net_bb[2] <= pill_x1 - 2, (w_chk, net_bb, pill_x1, net_items[0][0])
+                assert pill_x2 < cfg_bb[0], (w_chk, pill_x2, cfg_bb)
+            app.panel_w = app._canvas_w = 560
+
+            # (c) _on_header_nav(-1 / +1) toggles Left MEDIA & Right CFG wings
+            app._close_all_wings_to_home(animate=False)
+            with patch.object(app.root, "after", return_value="nav-job"):
+                app._on_header_nav(-1)
+                app._cancel_wing_anim("media")
+                assert app._wing_open["media"] is True and app._wing_open["cfg"] is False
+                app._on_header_nav(1)
+                app._cancel_wing_anim("cfg")
+                assert app._wing_open["media"] is True and app._wing_open["cfg"] is True
+                app._on_header_nav(-1)
+                app._cancel_wing_anim("media")
+                assert app._wing_open["media"] is False and app._wing_open["cfg"] is True
+            app._close_all_wings_to_home(animate=False)
+
+            # MEDIA tab fallback in empty / idle state
+            app._media_data = {
+                "has_media": False,
+                "smtc_available": True,
+                "status": "idle",
+                "title": "",
+                "artist": "",
+                "album": "",
+                "app_name": "",
+                "position_sec": 0.0,
+                "duration_sec": 0.0,
+                "can_seek": False,
+                "thumbnail_bytes": None,
+                "thumbnail_key": "",
+                "session_index": 0,
+                "session_count": 0,
+                "sessions": [],
+                "vol": 0.5,
+                "muted": True,
+                "vol_available": True,
+            }
+            app._switch_tab("media", animate=False)
+            assert app.active_tab == "media"
+            med_empty_texts = _all_texts()
+            assert "MULTIMEDIA" in med_empty_texts, med_empty_texts
+            assert "IDLE" in med_empty_texts and "--:--" in med_empty_texts, med_empty_texts
+            assert any("No active media session" in t for t in med_empty_texts), med_empty_texts
+
+            # Esc from in-panel MEDIA returns to HOME; Esc from HOME collapses
+            with patch.object(app, "collapse_to_nochi") as col_spy, \
+                 patch.object(app, "_switch_tab", wraps=app._switch_tab) as sw_spy:
+                with patch.object(app.root, "after", return_value="slide-job"):
+                    app._on_escape()
+                app._cancel_slide()
+                assert col_spy.call_count == 0
+                assert any(c.args and c.args[0] == "home" for c in sw_spy.call_args_list), sw_spy.call_args_list
+            app._switch_tab("home", animate=False)
+            with patch.object(app, "collapse_to_nochi") as col_spy:
+                app._on_escape()
+                assert col_spy.call_count == 1
+
+            # Toggle show_media hides/shows MEDIA / MED header button
+            app.show_media = True
+            app.panel_w = app._canvas_w = 560
+            app._render()
+            assert "MEDIA" in _all_texts(), _all_texts()
+            app.panel_w = app._canvas_w = 500
+            app._render()
+            assert "MED" in _all_texts(), _all_texts()
+
+            app.show_media = False
+            app.panel_w = app._canvas_w = 560
+            app._render()
+            t_off_560 = _all_texts()
+            assert "MEDIA" not in t_off_560 and "MED" not in t_off_560, t_off_560
+            app.panel_w = app._canvas_w = 500
+            app._render()
+            t_off_500 = _all_texts()
+            assert "MEDIA" not in t_off_500 and "MED" not in t_off_500, t_off_500
+            app._switch_tab("media", animate=False)
+            assert app.active_tab == "home", app.active_tab
+
+            # Regression: copying password to clipboard must NOT destroy companion wings
+            app.show_media = True
+            app.panel_w = app._canvas_w = 760
+            app._active_mon = {
+                "monitor": (0, 0, 1920, 1080),
+                "work": (0, 0, 1920, 1040),
+            }
+            app._is_open = True
+            app._copy_to_clipboard("RegTestPass!99", sensitive=True)
+            assert app._wings["media"].is_alive(), "media wing destroyed by clipboard copy"
+            assert app._wings["cfg"].is_alive(), "cfg wing destroyed by clipboard copy"
+            app._set_wing_open("media", True, animate=False)
+            app._set_wing_open("cfg", True, animate=False)
+            assert app._wing_open["media"] and app._wings["media"].visible, "media wing not visible"
+            assert app._wing_open["cfg"] and app._wings["cfg"].visible, "cfg wing not visible"
+            app._reposition_open_wings()
+            app._hide_all_wings_immediate()
+        finally:
+            mod.ANIM_STYLES[mod._DEFAULT_ANIM_STYLE] = orig_style_842
+    finally:
+        app._quit()
+
+
+try:
+    _verify_method_a_3tab_and_multimedia()
+    report("8.42 Dynamic Island + Pop-Out Spring Morph + Multimedia + < > Cycle Buttons", True)
+except Exception as e:
+    report("8.42 Dynamic Island + Pop-Out Spring Morph + Multimedia + < > Cycle Buttons", False, repr(e))
 
 
 # ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 # NON_ASCII = 0  (all source bytes are 7-bit ASCII)
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import asyncio
 import base64
 import ctypes
 from ctypes import wintypes
@@ -2131,6 +2132,8 @@ def _short_device_name(raw):
         return "MonsGeek"
     if "vxe" in sl:
         return "VXE Mouse"
+    if "silentium" in sl or "hyperwork" in sl or "hpw-ms1" in sl or "hpw-ms01" in sl or "ms01" in sl:
+        return "Silentium"
     if "xbox" in sl:
         return "Xbox"
     if "dualsense" in sl or "wireless controller" in sl:
@@ -2155,10 +2158,11 @@ class KeyboardActivityMonitor:
     NEVER logs scan codes or virtual keys, and performs ZERO USB/HID device IO.
     """
 
-    TRACKED_IDS = ("vid_25a7&pid_fa19", "vid_320f&pid_5088")
+    TRACKED_IDS = ("vid_25a7&pid_fa19", "vid_320f&pid_5088", "vid_25a7&pid_fa61")
     _WM_INPUT = 0x00FF
     _WM_QUIT = 0x0012
     _RID_HEADER = 0x10000005
+    _RIM_TYPEMOUSE = 0
     _RIM_TYPEKEYBOARD = 1
     _RIDI_DEVICENAME = 0x20000007
     _RIDEV_INPUTSINK = 0x00000100
@@ -2264,7 +2268,7 @@ class KeyboardActivityMonitor:
         )
         if rc == 0xFFFFFFFF or rc < ctypes.sizeof(_RAWINPUTHEADER):
             return
-        if hdr.dwType != self._RIM_TYPEKEYBOARD:
+        if hdr.dwType not in (self._RIM_TYPEKEYBOARD, self._RIM_TYPEMOUSE):
             return
 
         hdev = hdr.hDevice
@@ -2279,13 +2283,19 @@ class KeyboardActivityMonitor:
                     self._hdev_cache.clear()
                 self._hdev_cache[hkey] = matched
 
+        is_kb = (hdr.dwType == self._RIM_TYPEKEYBOARD)
+        if not is_kb and matched is None:
+            return
+
         now_m = time.monotonic()
         cb_to_call = None
         with self._lock:
-            self._last_any_input_mono = now_m
+            if is_kb:
+                self._last_any_input_mono = now_m
             if matched is not None:
                 prev_ts = self._last_seen.get(matched, 0.0)
-                self._last_seen[matched] = now_m
+                if is_kb or prev_ts == 0.0 or (now_m - prev_ts) >= 1.0:
+                    self._last_seen[matched] = now_m
                 if prev_ts == 0.0 or (now_m - prev_ts) >= self._reactivate_gap:
                     cb_to_call = self._on_change
 
@@ -2325,8 +2335,11 @@ class KeyboardActivityMonitor:
                     self._HWND_MESSAGE, None, hinst, None,
                 )
             if hwnd:
-                rid = _RAWINPUTDEVICE(1, 6, self._RIDEV_INPUTSINK, hwnd)
-                if self._u32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(_RAWINPUTDEVICE)):
+                rids = (_RAWINPUTDEVICE * 2)(
+                    _RAWINPUTDEVICE(1, 6, self._RIDEV_INPUTSINK, hwnd),
+                    _RAWINPUTDEVICE(1, 2, self._RIDEV_INPUTSINK, hwnd),
+                )
+                if self._u32.RegisterRawInputDevices(rids, 2, ctypes.sizeof(_RAWINPUTDEVICE)):
                     registered_rid = True
                 else:
                     log_line("KeyboardActivityMonitor RegisterRawInputDevices err=%d" % ctypes.get_last_error())
@@ -2349,8 +2362,11 @@ class KeyboardActivityMonitor:
         finally:
             if registered_rid:
                 try:
-                    rid_rem = _RAWINPUTDEVICE(1, 6, self._RIDEV_REMOVE, None)
-                    self._u32.RegisterRawInputDevices(ctypes.byref(rid_rem), 1, ctypes.sizeof(_RAWINPUTDEVICE))
+                    rids_rem = (_RAWINPUTDEVICE * 2)(
+                        _RAWINPUTDEVICE(1, 6, self._RIDEV_REMOVE, None),
+                        _RAWINPUTDEVICE(1, 2, self._RIDEV_REMOVE, None),
+                    )
+                    self._u32.RegisterRawInputDevices(rids_rem, 2, ctypes.sizeof(_RAWINPUTDEVICE))
                 except Exception:
                     pass
             if hwnd:
@@ -2484,6 +2500,7 @@ class PeripheralBatteryMonitor:
         self._compx_cand_sig = None
         self._compx_enum_ts = 0.0
         self._compx_poll_ts = 0.0
+        self._has_silentium_24g = False
         self._seq = 0
         self._kb_act = KeyboardActivityMonitor()
 
@@ -2775,6 +2792,7 @@ class PeripheralBatteryMonitor:
 
         has_gmk81_24g = False
         has_akko_24g = False
+        self._has_silentium_24g = False
         compx_cand_paths = []
         idx = 0
         try:
@@ -2805,6 +2823,10 @@ class PeripheralBatteryMonitor:
                 if "vid_25a7&pid_fa19" in pl:
                     # Akko 2.4G keyboard dongle -- detect only, never open
                     has_akko_24g = True
+                    continue
+                if "vid_25a7&pid_fa61" in pl:
+                    # HyperWork Silentium (HPW-MS01) 2.4G mouse dongle -- passive detect only
+                    self._has_silentium_24g = True
                     continue
                 if "vid_3554&" in pl:
                     # CompX / VXE mouse vendor interface -- safe to open (not a keyboard)
@@ -3076,6 +3098,23 @@ class PeripheralBatteryMonitor:
                     "id": "hid_kb:320f:5088",
                     "name": "GMK81",
                     "full_name": "Zuoya GMK81 2.4G Keyboard",
+                    "level": None,
+                    "charging": False,
+                    "connected": True,
+                    "transport": "2.4G",
+                    "priority": 2,
+                    "telemetry": "activity",
+                })
+            if (
+                self._has_silentium_24g
+                and self._kb_act.is_active("vid_25a7&pid_fa61", ttl_sec=kb_ttl)
+                and "silentium" not in bt_connected_names
+                and "silentium" not in hid_names
+            ):
+                devices.append({
+                    "id": "hid_mouse:25a7:fa61",
+                    "name": "Silentium",
+                    "full_name": "HyperWork Silentium 2.4G Mouse",
                     "level": None,
                     "charging": False,
                     "connected": True,
@@ -4835,3 +4874,1271 @@ def fetch_all_quotas_concurrent(accs: list, timeout: float = 4.5) -> list:
             err["error"] = "Timeout"
             results[idx] = err
     return results
+
+
+# ---------------------------------------------------------------------------
+# MediaMonitor (Windows SMTC + Core Audio Master Volume / Mute)
+# ---------------------------------------------------------------------------
+class _COM_GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _make_com_guid(d1: int, d2: int, d3: int, d4: tuple) -> _COM_GUID:
+    return _COM_GUID(d1, d2, d3, (ctypes.c_ubyte * 8)(*d4))
+
+
+_CLSID_MMDeviceEnumerator = _make_com_guid(
+    0xBCDE0395, 0xE52F, 0x467C,
+    (0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E),
+)
+_IID_IMMDeviceEnumerator = _make_com_guid(
+    0xA95664D2, 0x9614, 0x4F35,
+    (0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6),
+)
+_IID_IAudioEndpointVolume = _make_com_guid(
+    0x5CDF2C82, 0x841E, 0x4546,
+    (0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A),
+)
+
+_CLSCTX_ALL = 23
+_COINIT_MULTITHREADED = 0x0
+_RPC_E_CHANGED_MODE = -2147417850  # 0x80010106 signed 32-bit HRESULT
+
+_VK_VOLUME_MUTE = 0xAD
+_VK_MEDIA_NEXT_TRACK = 0xB0
+_VK_MEDIA_PREV_TRACK = 0xB1
+_VK_MEDIA_PLAY_PAUSE = 0xB3
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+
+_u32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+_u32.keybd_event.restype = None
+
+try:
+    _ole32 = ctypes.WinDLL("ole32")
+    _ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    _ole32.CoInitializeEx.restype = ctypes.c_long
+    _ole32.CoUninitialize.argtypes = []
+    _ole32.CoUninitialize.restype = None
+    _ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_COM_GUID),
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_COM_GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _ole32.CoCreateInstance.restype = ctypes.c_long
+except Exception:
+    _ole32 = None
+
+
+def _com_vtable_fn(com_ptr: int, idx: int, restype, *argtypes):
+    vtable = ctypes.cast(com_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    fn_type = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    return fn_type(vtable[idx])
+
+
+def _com_release(com_ptr: int) -> None:
+    if not com_ptr:
+        return
+    try:
+        _com_vtable_fn(com_ptr, 2, wintypes.ULONG)(com_ptr)
+    except Exception:
+        pass
+
+
+def _with_audio_endpoint(callback):
+    """Acquire default console render IAudioEndpointVolume, invoke callback(ptr), release cleanly."""
+    if _ole32 is None:
+        return False, None
+    hr_init = _ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
+    need_uninit = hr_init in (0, 1)
+    if hr_init < 0 and hr_init != _RPC_E_CHANGED_MODE:
+        return False, None
+
+    enum_p = ctypes.c_void_p()
+    dev_p = ctypes.c_void_p()
+    vol_p = ctypes.c_void_p()
+    try:
+        hr = _ole32.CoCreateInstance(
+            ctypes.byref(_CLSID_MMDeviceEnumerator),
+            None,
+            _CLSCTX_ALL,
+            ctypes.byref(_IID_IMMDeviceEnumerator),
+            ctypes.byref(enum_p),
+        )
+        if hr < 0 or not enum_p.value:
+            return False, None
+
+        get_default = _com_vtable_fn(
+            enum_p.value,
+            4,
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = get_default(enum_p.value, 0, 0, ctypes.byref(dev_p))
+        if hr < 0 or not dev_p.value:
+            return False, None
+
+        activate = _com_vtable_fn(
+            dev_p.value,
+            3,
+            ctypes.c_long,
+            ctypes.POINTER(_COM_GUID),
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = activate(
+            dev_p.value,
+            ctypes.byref(_IID_IAudioEndpointVolume),
+            _CLSCTX_ALL,
+            None,
+            ctypes.byref(vol_p),
+        )
+        if hr < 0 or not vol_p.value:
+            return False, None
+
+        return True, callback(vol_p.value)
+    except Exception:
+        return False, None
+    finally:
+        if vol_p.value:
+            _com_release(vol_p.value)
+        if dev_p.value:
+            _com_release(dev_p.value)
+        if enum_p.value:
+            _com_release(enum_p.value)
+        if need_uninit:
+            try:
+                _ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _send_media_vk(vk_code: int) -> bool:
+    try:
+        _u32.keybd_event(vk_code, 0, _KEYEVENTF_EXTENDEDKEY, 0)
+        _u32.keybd_event(vk_code, 0, _KEYEVENTF_EXTENDEDKEY | _KEYEVENTF_KEYUP, 0)
+        return True
+    except Exception:
+        return False
+
+
+_MEDIA_THUMB_MAX_BYTES = 2 * 1024 * 1024
+_MEDIA_THUMB_CACHE_MAX = 16
+
+_MEDIA_APP_PATTERNS = (
+    ("spotify", "Spotify"),
+    ("youtube music", "YT Music"),
+    ("youtube-music", "YT Music"),
+    ("ytmusic", "YT Music"),
+    ("chrome", "Chrome"),
+    ("msedge", "Edge"),
+    ("microsoftedge", "Edge"),
+    ("firefox", "Firefox"),
+    ("308046b0af4a39cb", "Firefox"),
+    ("brave", "Brave"),
+    ("vivaldi", "Vivaldi"),
+    ("opera", "Opera"),
+    ("vlc", "VLC"),
+    ("zunemusic", "Music"),
+    ("applemusic", "Apple Music"),
+    ("itunes", "iTunes"),
+    ("windowsmediaplayer", "Media Player"),
+    ("foobar2000", "foobar2000"),
+    ("aimp", "AIMP"),
+    ("tidal", "TIDAL"),
+    ("deezer", "Deezer"),
+    ("soundcloud", "SoundCloud"),
+    ("discord", "Discord"),
+    ("telegram", "Telegram"),
+    ("potplayer", "PotPlayer"),
+    ("mpc-hc", "MPC-HC"),
+    ("mpc-be", "MPC-BE"),
+    ("mpv", "mpv"),
+    ("musicbee", "MusicBee"),
+    ("cider", "Cider"),
+    ("plex", "Plex"),
+)
+
+_WINRT_SMTC_LOCK = threading.Lock()
+_WINRT_SMTC_LOADED = False
+_WINRT_SMTC_OK = False
+_WINRT_GSMTCSM = None
+_WINRT_PB_STATUS = None
+_WINRT_DATA_READER = None
+_WINRT_INPUT_OPTS = None
+
+
+def _load_winrt_smtc() -> bool:
+    global _WINRT_SMTC_LOADED, _WINRT_SMTC_OK
+    global _WINRT_GSMTCSM, _WINRT_PB_STATUS, _WINRT_DATA_READER, _WINRT_INPUT_OPTS
+    if _WINRT_SMTC_LOADED:
+        return _WINRT_SMTC_OK
+    with _WINRT_SMTC_LOCK:
+        if _WINRT_SMTC_LOADED:
+            return _WINRT_SMTC_OK
+        try:
+            from winrt.windows.media.control import (
+                GlobalSystemMediaTransportControlsSessionManager as _gsmtcsm,
+                GlobalSystemMediaTransportControlsSessionPlaybackStatus as _pb_status,
+            )
+            from winrt.windows.storage.streams import (
+                DataReader as _data_reader,
+                InputStreamOptions as _input_opts,
+            )
+            _WINRT_GSMTCSM = _gsmtcsm
+            _WINRT_PB_STATUS = _pb_status
+            _WINRT_DATA_READER = _data_reader
+            _WINRT_INPUT_OPTS = _input_opts
+            _WINRT_SMTC_OK = True
+        except Exception:
+            _WINRT_GSMTCSM = None
+            _WINRT_PB_STATUS = None
+            _WINRT_DATA_READER = None
+            _WINRT_INPUT_OPTS = None
+            _WINRT_SMTC_OK = False
+        _WINRT_SMTC_LOADED = True
+        return _WINRT_SMTC_OK
+
+
+def _clean_media_app_name(app_id: str) -> str:
+    raw = str(app_id or "").strip()
+    if not raw:
+        return "Media"
+    low = raw.lower()
+    for pat, label in _MEDIA_APP_PATTERNS:
+        if pat in low:
+            return label
+    name = raw.replace("/", "\\").rsplit("\\", 1)[-1]
+    if "!" in name:
+        pkg, app_part = name.split("!", 1)
+        if app_part and app_part.lower() not in ("app", "application", "main"):
+            name = app_part
+        else:
+            name = pkg
+    if "_" in name:
+        base, tail = name.rsplit("_", 1)
+        if base and len(tail) >= 10:
+            name = base
+    if name.lower().endswith(".exe"):
+        name = name[:-4]
+    if "." in name:
+        parts = [p for p in name.split(".") if p]
+        if parts:
+            name = parts[-1]
+    name = name.strip()
+    if len(name) >= 12 and all(ch in "0123456789abcdefABCDEF" for ch in name):
+        return "Browser"
+    if not name:
+        return "Media"
+    return name[:24]
+
+
+def _timedelta_to_sec(val) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, timedelta):
+        sec = val.total_seconds()
+    elif hasattr(val, "total_seconds"):
+        sec = float(val.total_seconds())
+    else:
+        try:
+            sec = float(val) / 10_000_000.0
+        except Exception:
+            return 0.0
+    return sec if sec > 0.0 else 0.0
+
+
+def _map_playback_status(status_val) -> str:
+    try:
+        ival = int(status_val)
+    except Exception:
+        return "idle"
+    if ival == 4:
+        return "playing"
+    if ival == 5:
+        return "paused"
+    if ival == 3:
+        return "stopped"
+    return "idle"
+
+
+async def _read_smtc_thumbnail_async(thumb_ref):
+    if thumb_ref is None or _WINRT_DATA_READER is None:
+        return None
+    stream = None
+    reader = None
+    try:
+        stream = await asyncio.wait_for(thumb_ref.open_read_async(), timeout=1.5)
+        if stream is None:
+            return None
+        size = int(getattr(stream, "size", 0) or 0)
+        if size > _MEDIA_THUMB_MAX_BYTES:
+            return None
+        reader = _WINRT_DATA_READER(stream)
+        if _WINRT_INPUT_OPTS is not None:
+            try:
+                reader.input_stream_options = _WINRT_INPUT_OPTS.READ_AHEAD
+            except Exception:
+                pass
+        chunks = bytearray()
+        if size > 0:
+            rem = size
+            while rem > 0:
+                want = min(65536, rem)
+                loaded = int(await asyncio.wait_for(reader.load_async(want), timeout=1.5))
+                if loaded <= 0:
+                    break
+                buf = bytearray(loaded)
+                reader.read_bytes(buf)
+                chunks.extend(buf)
+                rem -= loaded
+                if len(chunks) > _MEDIA_THUMB_MAX_BYTES:
+                    return None
+        else:
+            while len(chunks) <= _MEDIA_THUMB_MAX_BYTES:
+                loaded = int(await asyncio.wait_for(reader.load_async(65536), timeout=1.5))
+                if loaded <= 0:
+                    break
+                if len(chunks) + loaded > _MEDIA_THUMB_MAX_BYTES:
+                    return None
+                buf = bytearray(loaded)
+                reader.read_bytes(buf)
+                chunks.extend(buf)
+        return bytes(chunks) if chunks else None
+    except Exception:
+        return None
+    finally:
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+class MediaMonitor:
+    """Windows SMTC media session monitor + pure-ctypes Core Audio master volume."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._loop_lock = threading.Lock()
+        self._loop = None
+        self._loop_thread = None
+        self._stopped = False
+        self._mgr = None
+
+        self._selected_idx = 0
+        self._manual_idx = None
+        self._last_session_count = 0
+        self._thumb_cache = {}
+        self._thumb_order = []
+        self._recent_tracks = []
+        self._last_track_sig = ""
+
+        self._ext_lock = threading.Lock()
+        self._bridge = None
+        self._bridge_failed = False
+        self._bridge_active = False
+        self._bridge_can_seek = False
+        self._mixer = None
+        self._mixer_failed = False
+        self._app_vol_cache = []
+        self._app_vol_cache_ts = 0.0
+
+        self._smtc_available = False
+        try:
+            self._smtc_available = _load_winrt_smtc()
+        except Exception:
+            self._smtc_available = False
+
+    def _ensure_bridge(self):
+        if self._stopped or self._bridge_failed:
+            return None
+        if self._bridge is not None:
+            return self._bridge
+        with self._ext_lock:
+            if self._stopped or self._bridge_failed:
+                return None
+            if self._bridge is not None:
+                return self._bridge
+            try:
+                from nochi_media_ext import MediaBridgeServer
+                srv = MediaBridgeServer()
+                if srv.start():
+                    self._bridge = srv
+                    return srv
+                self._bridge_failed = True
+                return None
+            except Exception:
+                self._bridge_failed = True
+                return None
+
+    def _ensure_mixer(self):
+        if self._stopped or self._mixer_failed:
+            return None
+        if self._mixer is not None:
+            return self._mixer
+        with self._ext_lock:
+            if self._stopped or self._mixer_failed:
+                return None
+            if self._mixer is not None:
+                return self._mixer
+            try:
+                from nochi_media_ext import PerAppAudioMixer
+                self._mixer = PerAppAudioMixer()
+                return self._mixer
+            except Exception:
+                self._mixer_failed = True
+                return None
+
+    def _ensure_loop(self):
+        if self._stopped or not self._smtc_available:
+            return None
+        with self._loop_lock:
+            if self._stopped:
+                return None
+            if (
+                self._loop is not None
+                and not self._loop.is_closed()
+                and self._loop_thread is not None
+                and self._loop_thread.is_alive()
+            ):
+                return self._loop
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _runner():
+                asyncio.set_event_loop(loop)
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    try:
+                        pending = asyncio.all_tasks(loop)
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            loop.run_until_complete(
+                                asyncio.gather(*pending, return_exceptions=True)
+                            )
+                    except Exception:
+                        pass
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
+
+            th = threading.Thread(target=_runner, name="NochiMediaLoop", daemon=True)
+            th.start()
+            ready.wait(timeout=2.0)
+            self._loop = loop
+            self._loop_thread = th
+            return loop
+
+    def _run_async(self, coro, timeout: float = 2.5):
+        loop = self._ensure_loop()
+        if loop is None:
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return None
+        fut = None
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+            return fut.result(timeout=timeout)
+        except Exception:
+            if fut is not None:
+                try:
+                    fut.cancel()
+                except Exception:
+                    pass
+            return None
+
+    async def _get_manager_async(self):
+        if _WINRT_GSMTCSM is None:
+            return None
+        if self._mgr is not None:
+            return self._mgr
+        try:
+            self._mgr = await asyncio.wait_for(_WINRT_GSMTCSM.request_async(), timeout=2.0)
+            return self._mgr
+        except Exception:
+            self._mgr = None
+            return None
+
+    def _select_session(self, sessions: list, cur_session):
+        count = len(sessions)
+        if count == 0:
+            with self._lock:
+                self._selected_idx = 0
+                self._manual_idx = None
+                self._last_session_count = 0
+            return None, 0
+
+        with self._lock:
+            manual = self._manual_idx
+            self._last_session_count = count
+
+        if manual is not None and 0 <= manual < count:
+            idx = manual
+        else:
+            if manual is not None:
+                with self._lock:
+                    self._manual_idx = None
+            cur_idx = None
+            if cur_session is not None:
+                cur_app = str(getattr(cur_session, "source_app_user_model_id", "") or "").lower()
+                for i, s in enumerate(sessions):
+                    try:
+                        if s == cur_session:
+                            cur_idx = i
+                            break
+                    except Exception:
+                        pass
+                if cur_idx is None and cur_app:
+                    for i, s in enumerate(sessions):
+                        sapp = str(getattr(s, "source_app_user_model_id", "") or "").lower()
+                        if sapp == cur_app:
+                            cur_idx = i
+                            break
+
+            playing_indices = []
+            for i, s in enumerate(sessions):
+                try:
+                    pb = s.get_playback_info()
+                    if pb is not None and int(pb.playback_status) == 4:
+                        playing_indices.append(i)
+                except Exception:
+                    pass
+
+            if cur_idx is not None and cur_idx in playing_indices:
+                idx = cur_idx
+            elif playing_indices:
+                idx = playing_indices[0]
+            elif cur_idx is not None:
+                idx = cur_idx
+            else:
+                idx = 0
+
+        with self._lock:
+            self._selected_idx = idx
+        return sessions[idx], idx
+
+    def _get_cached_thumb(self, key: str):
+        if not key:
+            return None
+        with self._lock:
+            return self._thumb_cache.get(key)
+
+    def _set_cached_thumb(self, key: str, data: bytes) -> None:
+        if not key or not data:
+            return
+        with self._lock:
+            if key in self._thumb_cache:
+                self._thumb_cache[key] = data
+                return
+            self._thumb_cache[key] = data
+            self._thumb_order.append(key)
+            while len(self._thumb_order) > _MEDIA_THUMB_CACHE_MAX:
+                old = self._thumb_order.pop(0)
+                self._thumb_cache.pop(old, None)
+
+    async def _poll_smtc_async(self):
+        mgr = await self._get_manager_async()
+        if mgr is None:
+            return None
+        try:
+            raw_sessions = mgr.get_sessions()
+            sessions = list(raw_sessions) if raw_sessions is not None else []
+            cur_session = mgr.get_current_session()
+        except Exception:
+            self._mgr = None
+            return None
+
+        session_names = [
+            _clean_media_app_name(getattr(s, "source_app_user_model_id", ""))
+            for s in sessions
+        ]
+        if not sessions:
+            self._select_session([], None)
+            with self._lock:
+                recent_snap = list(self._recent_tracks)
+            return {
+                "has_media": False,
+                "status": "idle",
+                "title": "",
+                "artist": "",
+                "album": "",
+                "app_name": "",
+                "position_sec": 0.0,
+                "duration_sec": 0.0,
+                "can_seek": False,
+                "thumbnail_bytes": None,
+                "thumbnail_key": "",
+                "session_index": 0,
+                "session_count": 0,
+                "sessions": [],
+                "session_items": [],
+                "recent_tracks": recent_snap,
+            }
+
+        target, idx = self._select_session(sessions, cur_session)
+        app_id = str(getattr(target, "source_app_user_model_id", "") or "")
+        app_name = session_names[idx] if idx < len(session_names) else _clean_media_app_name(app_id)
+
+        pb_info = None
+        try:
+            pb_info = target.get_playback_info()
+        except Exception:
+            pb_info = None
+
+        status = _map_playback_status(getattr(pb_info, "playback_status", 0) if pb_info else 0)
+
+        title = ""
+        artist = ""
+        album = ""
+        thumb_ref = None
+        try:
+            props = await asyncio.wait_for(target.try_get_media_properties_async(), timeout=1.5)
+            if props is not None:
+                title = str(getattr(props, "title", "") or "").strip()
+                artist = str(getattr(props, "artist", "") or "").strip()
+                album = str(getattr(props, "album_title", "") or "").strip()
+                thumb_ref = getattr(props, "thumbnail", None)
+        except Exception:
+            pass
+
+        pos_sec = 0.0
+        duration_sec = 0.0
+        try:
+            tl = target.get_timeline_properties()
+            if tl is not None:
+                start_sec = _timedelta_to_sec(getattr(tl, "start_time", None))
+                end_sec = _timedelta_to_sec(getattr(tl, "end_time", None))
+                max_seek_sec = _timedelta_to_sec(getattr(tl, "max_seek_time", None))
+                raw_pos = _timedelta_to_sec(getattr(tl, "position", None))
+                eff_end = end_sec if end_sec > start_sec else max(end_sec, max_seek_sec)
+                if eff_end > start_sec:
+                    duration_sec = eff_end - start_sec
+                    pos_sec = max(0.0, raw_pos - start_sec) if raw_pos >= start_sec else max(0.0, raw_pos)
+                else:
+                    duration_sec = max(0.0, eff_end)
+                    pos_sec = max(0.0, raw_pos)
+
+                if status == "playing":
+                    last_upd = getattr(tl, "last_updated_time", None)
+                    if isinstance(last_upd, datetime) and last_upd.year >= 2000:
+                        if last_upd.tzinfo is None:
+                            last_upd = last_upd.replace(tzinfo=timezone.utc)
+                        elapsed = (datetime.now(timezone.utc) - last_upd).total_seconds()
+                        if 0.0 < elapsed < 86400.0:
+                            rate = 1.0
+                            if pb_info is not None:
+                                pr = getattr(pb_info, "playback_rate", None)
+                                if pr is not None:
+                                    try:
+                                        prf = float(pr)
+                                        if 0.1 <= prf <= 4.0:
+                                            rate = prf
+                                    except Exception:
+                                        pass
+                            pos_sec += elapsed * rate
+
+                if duration_sec > 0.0:
+                    pos_sec = min(pos_sec, duration_sec)
+                pos_sec = max(0.0, pos_sec)
+        except Exception:
+            pos_sec = 0.0
+            duration_sec = 0.0
+
+        can_seek = False
+        try:
+            controls = getattr(pb_info, "controls", None) if pb_info is not None else None
+            if controls is not None and duration_sec > 0.0:
+                can_seek = bool(getattr(controls, "is_playback_position_enabled", False))
+        except Exception:
+            can_seek = False
+
+        has_media = (status in ("playing", "paused")) or (
+            status == "stopped" and bool(title or artist)
+        )
+        thumb_key = "%s|%s|%s" % (app_name, title, artist) if (has_media or title or artist) else ""
+        cache_key = "%s|%s|%s" % (app_id or app_name, title, artist) if thumb_key else ""
+        thumb_bytes = None
+        if cache_key:
+            cached = self._get_cached_thumb(cache_key)
+            if cached is not None:
+                thumb_bytes = cached
+            elif thumb_ref is not None:
+                data = await _read_smtc_thumbnail_async(thumb_ref)
+                if data:
+                    self._set_cached_thumb(cache_key, data)
+                    thumb_bytes = data
+
+        # Build lightweight preview list of active SMTC sessions (up to 5)
+        session_items = []
+        for s_i, sess in enumerate(sessions[:5]):
+            s_app = session_names[s_i] if s_i < len(session_names) else "Media"
+            if s_i == idx:
+                session_items.append({
+                    "index": s_i,
+                    "app_name": s_app,
+                    "status": status,
+                    "title": title,
+                    "artist": artist,
+                    "active": True,
+                })
+                continue
+            s_st = "idle"
+            s_title = ""
+            s_artist = ""
+            try:
+                spb = sess.get_playback_info()
+                s_st = _map_playback_status(getattr(spb, "playback_status", 0) if spb else 0)
+            except Exception:
+                pass
+            try:
+                sprops = await asyncio.wait_for(sess.try_get_media_properties_async(), timeout=0.35)
+                if sprops is not None:
+                    s_title = str(getattr(sprops, "title", "") or "").strip()
+                    s_artist = str(getattr(sprops, "artist", "") or "").strip()
+            except Exception:
+                pass
+            session_items.append({
+                "index": s_i,
+                "app_name": s_app,
+                "status": s_st,
+                "title": s_title,
+                "artist": s_artist,
+                "active": False,
+            })
+
+        # Record track transitions into in-session recently played history
+        if has_media and title:
+            sig = "%s|%s|%s" % (app_name.lower(), title.lower(), artist.lower())
+            with self._lock:
+                if sig != self._last_track_sig:
+                    self._last_track_sig = sig
+                    self._recent_tracks = [
+                        t for t in self._recent_tracks
+                        if ("%s|%s|%s" % (
+                            t.get("app_name", "").lower(),
+                            t.get("title", "").lower(),
+                            t.get("artist", "").lower(),
+                        )) != sig
+                    ]
+                    self._recent_tracks.insert(0, {
+                        "title": title,
+                        "artist": artist,
+                        "app_name": app_name,
+                        "time": time.strftime("%H:%M"),
+                    })
+                    if len(self._recent_tracks) > 8:
+                        self._recent_tracks = self._recent_tracks[:8]
+                recent_snap = list(self._recent_tracks)
+        else:
+            with self._lock:
+                recent_snap = list(self._recent_tracks)
+
+        return {
+            "has_media": bool(has_media),
+            "status": status,
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "app_name": app_name,
+            "position_sec": float(pos_sec),
+            "duration_sec": float(duration_sec),
+            "can_seek": bool(can_seek),
+            "thumbnail_bytes": thumb_bytes,
+            "thumbnail_key": thumb_key,
+            "session_index": int(idx),
+            "session_count": len(sessions),
+            "sessions": session_names,
+            "session_items": session_items,
+            "recent_tracks": recent_snap,
+        }
+
+    def poll(self) -> dict:
+        vol, muted, vol_ok = self.get_volume()
+        base = {
+            "has_media": False,
+            "smtc_available": bool(self._smtc_available),
+            "status": "idle",
+            "title": "",
+            "artist": "",
+            "album": "",
+            "app_name": "",
+            "position_sec": 0.0,
+            "duration_sec": 0.0,
+            "can_seek": False,
+            "thumbnail_bytes": None,
+            "thumbnail_key": "",
+            "session_index": 0,
+            "session_count": 0,
+            "sessions": [],
+            "session_items": [],
+            "recent_tracks": list(self._recent_tracks),
+            "vol": float(vol),
+            "muted": bool(muted),
+            "vol_available": bool(vol_ok),
+            "is_live": False,
+            "bridge_connected": False,
+            "bridge_source": "",
+            "queue": [],
+            "app_volumes": [],
+        }
+        if self._stopped:
+            return base
+        if self._smtc_available:
+            smtc_data = self._run_async(self._poll_smtc_async(), timeout=2.5)
+            if isinstance(smtc_data, dict):
+                base.update(smtc_data)
+
+        # Merge browser extension bridge state (YouTube / YT Music / SoundCloud / Spotify Web)
+        b_state = None
+        bridge = self._ensure_bridge()
+        if bridge is not None:
+            try:
+                b_state = bridge.get_fresh_state(max_age_sec=8.0)
+            except Exception:
+                b_state = None
+
+        use_bridge = False
+        if isinstance(b_state, dict) and b_state:
+            app_low = str(base.get("app_name", "") or "").lower()
+            is_browser = any(
+                b in app_low
+                for b in ("browser", "zen", "firefox", "chrome", "edge", "brave", "opera", "vivaldi", "arc")
+            )
+            smtc_title = str(base.get("title", "") or "").strip().lower()
+            b_title = str(b_state.get("title", "") or "").strip().lower()
+            titles_match = bool(
+                smtc_title and b_title
+                and (smtc_title == b_title or smtc_title in b_title or b_title in smtc_title)
+            )
+            smtc_missing_dur = float(base.get("duration_sec", 0.0) or 0.0) <= 0.0
+            no_smtc_media = not bool(base.get("has_media", False))
+            use_bridge = no_smtc_media or titles_match or (is_browser and smtc_missing_dur)
+
+        if use_bridge:
+            base["bridge_connected"] = True
+            base["bridge_source"] = str(b_state.get("source") or "")
+            base["is_live"] = bool(b_state.get("is_live", False))
+            try:
+                b_pos = max(0.0, float(b_state.get("position_sec", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                b_pos = 0.0
+            try:
+                b_dur = max(0.0, float(b_state.get("duration_sec", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                b_dur = 0.0
+            if base["is_live"]:
+                base["duration_sec"] = 0.0
+                base["position_sec"] = b_pos
+                base["can_seek"] = False
+            elif b_dur > 0.0:
+                base["duration_sec"] = b_dur
+                base["position_sec"] = min(b_pos, b_dur)
+                base["can_seek"] = bool(b_state.get("can_seek", True))
+            q_raw = b_state.get("queue")
+            if isinstance(q_raw, list):
+                base["queue"] = list(q_raw)
+            if not base.get("has_media"):
+                b_st = str(b_state.get("status") or "idle").lower()
+                b_tit = str(b_state.get("title") or "").strip()
+                if b_tit or b_st in ("playing", "paused"):
+                    base["has_media"] = True
+                    base["status"] = b_st if b_st in ("playing", "paused", "stopped") else "playing"
+                    base["title"] = b_tit
+                    base["artist"] = str(b_state.get("artist") or "").strip()
+                    base["app_name"] = base["bridge_source"] or "Browser"
+            with self._lock:
+                self._bridge_active = True
+                self._bridge_can_seek = bool(base["can_seek"])
+        else:
+            with self._lock:
+                self._bridge_active = False
+                self._bridge_can_seek = False
+
+        # Refresh Per-App Audio Mixer list (1.5s cache)
+        now_m = time.monotonic()
+        with self._lock:
+            need_app_vol = (self._app_vol_cache_ts == 0.0) or ((now_m - self._app_vol_cache_ts) >= 1.5)
+        if need_app_vol:
+            mixer = self._ensure_mixer()
+            vols = None
+            if mixer is not None:
+                try:
+                    vols = mixer.list_app_volumes()
+                except Exception:
+                    vols = None
+            with self._lock:
+                self._app_vol_cache = list(vols) if isinstance(vols, list) else []
+                self._app_vol_cache_ts = now_m
+        with self._lock:
+            base["app_volumes"] = list(self._app_vol_cache)
+        return base
+
+    async def _media_cmd_async(self, method_name: str) -> bool:
+        mgr = await self._get_manager_async()
+        if mgr is None:
+            return False
+        try:
+            raw_sessions = mgr.get_sessions()
+            sessions = list(raw_sessions) if raw_sessions is not None else []
+            if not sessions:
+                return False
+            cur_session = mgr.get_current_session()
+            target, _ = self._select_session(sessions, cur_session)
+            if target is None:
+                return False
+            fn = getattr(target, method_name, None)
+            if fn is None:
+                return False
+            res = await asyncio.wait_for(fn(), timeout=1.5)
+            return bool(res)
+        except Exception:
+            self._mgr = None
+            return False
+
+    def play_pause(self) -> bool:
+        if self._smtc_available and not self._stopped:
+            ok = self._run_async(self._media_cmd_async("try_toggle_play_pause_async"), timeout=2.0)
+            if ok:
+                return True
+        return _send_media_vk(_VK_MEDIA_PLAY_PAUSE)
+
+    def next_track(self) -> bool:
+        if self._smtc_available and not self._stopped:
+            ok = self._run_async(self._media_cmd_async("try_skip_next_async"), timeout=2.0)
+            if ok:
+                return True
+        return _send_media_vk(_VK_MEDIA_NEXT_TRACK)
+
+    def prev_track(self) -> bool:
+        if self._smtc_available and not self._stopped:
+            ok = self._run_async(self._media_cmd_async("try_skip_previous_async"), timeout=2.0)
+            if ok:
+                return True
+        return _send_media_vk(_VK_MEDIA_PREV_TRACK)
+
+    async def _seek_fraction_async(self, frac: float) -> bool:
+        mgr = await self._get_manager_async()
+        if mgr is None:
+            return False
+        try:
+            raw_sessions = mgr.get_sessions()
+            sessions = list(raw_sessions) if raw_sessions is not None else []
+            if not sessions:
+                return False
+            cur_session = mgr.get_current_session()
+            target, _ = self._select_session(sessions, cur_session)
+            if target is None:
+                return False
+            tl = target.get_timeline_properties()
+            if tl is None:
+                return False
+            start_sec = _timedelta_to_sec(getattr(tl, "start_time", None))
+            end_sec = _timedelta_to_sec(getattr(tl, "end_time", None))
+            duration_sec = (end_sec - start_sec) if end_sec > start_sec else max(0.0, end_sec)
+            if duration_sec <= 0.0:
+                return False
+            target_sec = (start_sec if end_sec > start_sec else 0.0) + (frac * duration_sec)
+            ticks = max(0, int(round(target_sec * 10_000_000)))
+            res = await asyncio.wait_for(
+                target.try_change_playback_position_async(ticks),
+                timeout=1.5,
+            )
+            return bool(res)
+        except Exception:
+            self._mgr = None
+            return False
+
+    def seek_fraction(self, frac: float) -> bool:
+        try:
+            val = max(0.0, min(1.0, float(frac)))
+        except Exception:
+            return False
+        if self._stopped:
+            return False
+        with self._lock:
+            use_bridge = self._bridge_active and self._bridge_can_seek
+        if use_bridge:
+            bridge = self._ensure_bridge()
+            if bridge is not None:
+                try:
+                    if bridge.enqueue_command({"type": "seek_fraction", "value": val}):
+                        return True
+                except Exception:
+                    pass
+        if not self._smtc_available:
+            return False
+        res = self._run_async(self._seek_fraction_async(val), timeout=2.0)
+        return bool(res)
+
+    def play_queue_index(self, idx: int) -> bool:
+        if self._stopped:
+            return False
+        try:
+            q_idx = int(idx)
+        except (TypeError, ValueError):
+            return False
+        if q_idx < 0:
+            return False
+        bridge = self._ensure_bridge()
+        if bridge is None:
+            return False
+        try:
+            return bool(bridge.enqueue_command({"type": "play_queue_index", "index": q_idx}))
+        except Exception:
+            return False
+
+    async def _session_count_async(self):
+        mgr = await self._get_manager_async()
+        if mgr is None:
+            return None
+        try:
+            raw_sessions = mgr.get_sessions()
+            return len(list(raw_sessions)) if raw_sessions is not None else 0
+        except Exception:
+            self._mgr = None
+            return None
+
+    def select_session(self, index: int) -> int:
+        with self._lock:
+            count = self._last_session_count
+            if count <= 0:
+                self._selected_idx = 0
+                self._manual_idx = None
+                return 0
+            nxt = max(0, min(count - 1, int(index)))
+            self._selected_idx = nxt
+            self._manual_idx = nxt
+            return nxt
+
+    def cycle_session(self, delta: int = 1) -> int:
+        count = None
+        if self._smtc_available and not self._stopped:
+            count = self._run_async(self._session_count_async(), timeout=1.5)
+        with self._lock:
+            if count is None:
+                count = self._last_session_count
+            else:
+                self._last_session_count = count
+            if count <= 0:
+                self._manual_idx = None
+                self._selected_idx = 0
+                return 0
+            step = int(delta)
+            new_idx = (self._selected_idx + step) % count
+            self._manual_idx = new_idx
+            self._selected_idx = new_idx
+            return new_idx
+
+    @staticmethod
+    def get_volume() -> tuple:
+        def _read(vol_ptr: int):
+            lvl = ctypes.c_float(0.0)
+            get_vol = _com_vtable_fn(
+                vol_ptr, 9, ctypes.c_long, ctypes.POINTER(ctypes.c_float)
+            )
+            hr_v = get_vol(vol_ptr, ctypes.byref(lvl))
+            if hr_v < 0:
+                return None
+            muted = wintypes.BOOL(0)
+            get_mute = _com_vtable_fn(
+                vol_ptr, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL)
+            )
+            hr_m = get_mute(vol_ptr, ctypes.byref(muted))
+            if hr_m < 0:
+                return None
+            vol_clamped = max(0.0, min(1.0, float(lvl.value)))
+            return (vol_clamped, bool(muted.value), True)
+
+        ok, res = _with_audio_endpoint(_read)
+        if ok and res is not None:
+            return res
+        return (0.0, False, False)
+
+    @staticmethod
+    def set_volume(frac: float) -> bool:
+        try:
+            val = max(0.0, min(1.0, float(frac)))
+        except Exception:
+            return False
+
+        def _write(vol_ptr: int):
+            set_vol = _com_vtable_fn(
+                vol_ptr, 7, ctypes.c_long, ctypes.c_float, ctypes.c_void_p
+            )
+            hr = set_vol(vol_ptr, ctypes.c_float(val), None)
+            if hr < 0:
+                return False
+            if val > 0.0:
+                muted = wintypes.BOOL(0)
+                get_mute = _com_vtable_fn(
+                    vol_ptr, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL)
+                )
+                if get_mute(vol_ptr, ctypes.byref(muted)) >= 0 and bool(muted.value):
+                    set_mute = _com_vtable_fn(
+                        vol_ptr, 14, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p
+                    )
+                    set_mute(vol_ptr, 0, None)
+            return True
+
+        ok, res = _with_audio_endpoint(_write)
+        return bool(ok and res)
+
+    @staticmethod
+    def toggle_mute() -> bool:
+        def _toggle(vol_ptr: int):
+            muted = wintypes.BOOL(0)
+            get_mute = _com_vtable_fn(
+                vol_ptr, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL)
+            )
+            hr = get_mute(vol_ptr, ctypes.byref(muted))
+            if hr < 0:
+                return False
+            new_state = 0 if bool(muted.value) else 1
+            set_mute = _com_vtable_fn(
+                vol_ptr, 14, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p
+            )
+            hr2 = set_mute(vol_ptr, new_state, None)
+            return hr2 >= 0
+
+        ok, res = _with_audio_endpoint(_toggle)
+        if ok and res:
+            return True
+        return _send_media_vk(_VK_VOLUME_MUTE)
+
+    @staticmethod
+    def _norm_pids(pids) -> list:
+        if isinstance(pids, int):
+            return [pids] if pids > 0 else []
+        out = []
+        try:
+            for pid in pids:
+                pi = int(pid)
+                if pi > 0:
+                    out.append(pi)
+        except Exception:
+            return []
+        return out
+
+    def set_app_volume(self, pids, frac: float) -> bool:
+        if self._stopped:
+            return False
+        pid_list = self._norm_pids(pids)
+        if not pid_list:
+            return False
+        try:
+            val = max(0.0, min(1.0, float(frac)))
+        except Exception:
+            return False
+        mixer = self._ensure_mixer()
+        if mixer is None:
+            return False
+        try:
+            ok = bool(mixer.set_app_volume(pid_list, val))
+        except Exception:
+            return False
+        if ok:
+            with self._lock:
+                self._app_vol_cache_ts = 0.0
+        return ok
+
+    def set_app_mute(self, pids, muted: bool) -> bool:
+        if self._stopped:
+            return False
+        pid_list = self._norm_pids(pids)
+        if not pid_list:
+            return False
+        mixer = self._ensure_mixer()
+        if mixer is None:
+            return False
+        try:
+            ok = bool(mixer.set_app_mute(pid_list, bool(muted)))
+        except Exception:
+            return False
+        if ok:
+            with self._lock:
+                self._app_vol_cache_ts = 0.0
+        return ok
+
+    def toggle_app_mute(self, pids, app_key=None) -> bool:
+        if self._stopped:
+            return False
+        pid_list = self._norm_pids(pids)
+        if not pid_list:
+            return False
+        cur_muted = False
+        with self._lock:
+            for item in self._app_vol_cache:
+                if (app_key and item.get("key") == app_key) or (
+                    set(item.get("pids") or []) & set(pid_list)
+                ):
+                    cur_muted = bool(item.get("muted"))
+                    break
+        return self.set_app_mute(pid_list, not cur_muted)
+
+    def stop(self) -> None:
+        self._stopped = True
+        with self._loop_lock:
+            loop = self._loop
+            th = self._loop_thread
+            self._loop = None
+            self._loop_thread = None
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            try:
+                th.join(timeout=1.5)
+            except Exception:
+                pass
+        with self._ext_lock:
+            bridge = self._bridge
+            self._bridge = None
+            mixer = self._mixer
+            self._mixer = None
+        if bridge is not None:
+            try:
+                bridge.stop()
+            except Exception:
+                pass
+        if mixer is not None:
+            fn = getattr(mixer, "stop", None) or getattr(mixer, "close", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        with self._lock:
+            self._mgr = None
+            self._thumb_cache.clear()
+            self._thumb_order.clear()
+            self._manual_idx = None
+            self._selected_idx = 0
+            self._last_session_count = 0
+            self._bridge_active = False
+            self._bridge_can_seek = False
+            self._app_vol_cache = []
+            self._app_vol_cache_ts = 0.0

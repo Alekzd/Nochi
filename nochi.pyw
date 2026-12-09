@@ -106,6 +106,11 @@ from nochi_monitors import (
     ICON_FILE,
 )
 
+try:
+    from nochi_monitors import MediaMonitor
+except ImportError:
+    MediaMonitor = None
+
 def _noop_resolve_t3(ids):
     return set()
 
@@ -275,6 +280,30 @@ except ImportError:
     get_claude_logo_photo = None
 
 try:
+    from nochi_ui import get_album_art_photo
+except ImportError:
+    get_album_art_photo = None
+
+try:
+    from nochi_ui import get_media_glyph_photo
+except ImportError:
+    get_media_glyph_photo = None
+
+_ISLAND_TOP_GAP = getattr(nochi_ui, "_ISLAND_TOP_GAP", 8)
+_UI_APPLY_ISLAND_REGION = getattr(nochi_ui, "apply_island_region", None)
+
+
+def apply_island_region(hwnd, w, h, radius=14, redraw=True, left_x=0):
+    """Clip window to floating 4-corner rounded Dynamic Island (fallback to top-flush)."""
+    fn = getattr(nochi_ui, "apply_island_region", _UI_APPLY_ISLAND_REGION)
+    if callable(fn):
+        return fn(hwnd, w, h, radius=radius, redraw=redraw, left_x=left_x)
+    return apply_top_flush_region(
+        hwnd, w, h, bottom_radius=radius,
+        set_dwm=False, redraw=redraw, left_x=left_x,
+    )
+
+try:
     from PIL import Image, ImageTk
     import pystray
     _HAS_PYSTRAY = True
@@ -303,6 +332,30 @@ _DEFAULT_BATT_POLL_SEC = 300
 _BATT_POLL_PRESETS     = (("Auto", 0), ("60s", 60), ("300s", 300), ("600s", 600))
 _VALID_BATT_POLL_SECS  = (0, 60, 300, 600)
 _VALID_MODULE_MODES    = ("auto", "on", "off")
+_TAB_ORDER             = ("media", "home", "cfg")
+_WING_GAP              = 8
+_MEDIA_WING_W          = 350
+_CFG_WING_W            = 400
+_DEFAULT_MEDIA_DATA    = {
+    "has_media": False,
+    "smtc_available": False,
+    "status": "idle",
+    "title": "",
+    "artist": "",
+    "album": "",
+    "app_name": "",
+    "position_sec": 0.0,
+    "duration_sec": 0.0,
+    "can_seek": False,
+    "thumbnail_bytes": None,
+    "thumbnail_key": "",
+    "session_index": 0,
+    "session_count": 0,
+    "sessions": [],
+    "vol": 0.5,
+    "muted": False,
+    "vol_available": False,
+}
 
 # ---------------------------------------------------------------------------
 # 4.1 Animation Philosophy Registry & Pure-Math Curve Evaluators
@@ -540,6 +593,7 @@ def _load_config():
         "show_quota": "auto",
         "show_agents": "auto",
         "show_pass": True,
+        "show_media": True,
     }
     if os.path.exists(UI_CFG_FILE):
         try:
@@ -551,7 +605,7 @@ def _load_config():
                 defaults["font"] = raw["font"]
             if isinstance(raw.get("opacity"), (int, float)):
                 defaults["opacity"] = max(0.60, min(1.0, float(raw["opacity"])))
-            for bk in ("hover_open", "all_monitors", "pinned", "autostart", "auto_hide", "show_pass"):
+            for bk in ("hover_open", "all_monitors", "pinned", "autostart", "auto_hide", "show_pass", "show_media"):
                 if isinstance(raw.get(bk), bool):
                     defaults[bk] = raw[bk]
             if isinstance(raw.get("panel_w"), int):
@@ -586,9 +640,88 @@ def _save_config(app):
             "show_quota": app.show_quota,
             "show_agents": app.show_agents,
             "show_pass": bool(app.show_pass),
+            "show_media": bool(getattr(app, "show_media", True)),
         })
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Companion Side Wing (Left MEDIA / Right CFG pop-out window)
+# ---------------------------------------------------------------------------
+class _SideWing:
+    """Independent floating companion wing sliding out from Main Dynamic Island."""
+
+    def __init__(self, app, side):
+        self.app = app
+        self.side = side
+        self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.configure(bg=app.pal["bg"])
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.05)
+        self.win.report_callback_exception = app._on_tk_error
+        self.win.bind("<Escape>", app._on_escape)
+
+        self.canvas = tk.Canvas(
+            self.win, bg=app.pal["bg"], bd=0, highlightthickness=0
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<ButtonPress-1>", lambda e, s=side: app._on_wing_click(s, e))
+        self.canvas.bind("<B1-Motion>", lambda e, s=side: app._on_wing_drag(s, e))
+        self.canvas.bind("<ButtonRelease-1>", lambda e, s=side: app._on_wing_release(s, e))
+        self.canvas.bind("<Motion>", lambda e, s=side: app._on_wing_motion(s, e))
+
+        self.hwnd = None
+        self.photo_refs = []
+        self.hitboxes = []
+        self.slider_box = None
+        self.vol_slider_box = None
+        self.seek_slider_box = None
+        self.app_vol_sliders = []
+        self.width = _MEDIA_WING_W if side == "media" else _CFG_WING_W
+        self.height = 240
+        self.x = 0
+        self.y = 0
+        self.anim_id = None
+        self.anim_busy = False
+        self.timer_active = False
+        self.visible = False
+
+    def is_alive(self):
+        try:
+            return bool(self.win is not None and self.win.winfo_exists())
+        except Exception:
+            return False
+
+    def ensure_hwnd(self):
+        if not self.is_alive():
+            self.hwnd = None
+            return None
+        if not self.hwnd:
+            try:
+                self.win.update_idletasks()
+                self.hwnd = get_top_hwnd(self.win)
+                if self.hwnd:
+                    apply_toolwindow_style(self.hwnd)
+            except Exception:
+                self.hwnd = None
+        return self.hwnd
+
+    def destroy(self):
+        self.visible = False
+        self.photo_refs = []
+        self.hitboxes = []
+        self.slider_box = None
+        self.vol_slider_box = None
+        self.seek_slider_box = None
+        self.app_vol_sliders = []
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+        self.hwnd = None
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +746,7 @@ class NochiApp:
         self.show_quota    = cfg["show_quota"]
         self.show_agents   = cfg["show_agents"]
         self.show_pass     = cfg["show_pass"]
+        self.show_media    = cfg["show_media"]
         if self.autostart:
             try:
                 set_autostart(True)
@@ -626,6 +760,14 @@ class NochiApp:
         self.sys_mon   = SystemMonitor()
         self.agent_mon = AgentFSMonitor()
         self.batt_mon  = PeripheralBatteryMonitor()
+        self.media_mon = None
+        _media_cls = MediaMonitor or getattr(nochi_monitors, "MediaMonitor", None)
+        if callable(_media_cls):
+            try:
+                self.media_mon = _media_cls()
+            except Exception as ex:
+                log_line(f"media_mon init err: {ex}")
+                self.media_mon = None
 
         # Tkinter root (hidden controller window)
         self.root = tk.Tk()
@@ -664,7 +806,7 @@ class NochiApp:
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self._panel.bind("<Escape>", lambda e: self.collapse_to_nochi())
+        self._panel.bind("<Escape>", self._on_escape)
 
         # Reusable internal viewport canvas for scrollable Quota grid
         self._q_canvas = tk.Canvas(
@@ -696,7 +838,31 @@ class NochiApp:
         self._quota_total_h    = 0
         self._quota_vp_box     = None
         self._quota_sb_geom    = None
-        self._settings_open = False
+        self.active_tab = "home"
+        self._slide_anim_id = None
+        self._slide_busy = False
+        self._slide_timer_active = False
+        self._wing_open = {"media": False, "cfg": False}
+        self._wings = {
+            "media": _SideWing(self, "media"),
+            "cfg": _SideWing(self, "cfg"),
+        }
+        self._drag_wing = None
+        self._cfg_open_dd = None
+        self._media_data = dict(_DEFAULT_MEDIA_DATA)
+        self._media_busy = False
+        self._media_queue = queue.Queue()
+        self._media_poll_job = None
+        self._media_eq_phase = 0
+        self._media_eq_job = None
+        self._vol_slider_box = None
+        self._seek_slider_box = None
+        self._app_vol_sliders = []
+        self._drag_app_slider = None
+        self._app_vol_drag_last_ts = 0.0
+        self._drag_target = None
+        self._vol_drag_last_ts = 0.0
+        self._seek_drag_frac = None
         self._pointer_inside = False
         self._slider_box  = None
         self._dragging_slider = False
@@ -807,6 +973,8 @@ class NochiApp:
         self._panel.update_idletasks()
         self._panel_hwnd = get_top_hwnd(self._panel)
         apply_toolwindow_style(self._panel_hwnd)
+        for _w_init in self._wings.values():
+            _w_init.ensure_hwnd()
 
         # Tray
         self._tray_icon = None
@@ -819,6 +987,7 @@ class NochiApp:
         self.root.after(50,   self._poll_command_queue)
         self.root.after(200,  self._poll_sys_tick)
         self.root.after(400,  self._poll_agents_tick)
+        self._media_poll_job = self.root.after(500, self._poll_media_tick)
         self.root.after(600,  self._pulse_tick)
         self.root.after(1500, self._nochi_keep_topmost_tick)
 
@@ -851,6 +1020,88 @@ class NochiApp:
             f"Nochi started pid={os.getpid()} "
             f"panel_w={self.panel_w} theme={self.theme_name} monitors={len(get_all_monitors_full())}"
         )
+
+    # -----------------------------------------------------------------------
+    # Tab & Side-Wing compatibility property + Nochi bar sync helper
+    # -----------------------------------------------------------------------
+    @property
+    def _settings_open(self):
+        return bool(self._wing_open.get("cfg")) or self.active_tab == "cfg"
+
+    @_settings_open.setter
+    def _settings_open(self, val):
+        want = bool(val)
+        if want:
+            if self._is_open and self._wing_geometry("cfg")["can_pop"]:
+                self.active_tab = "home"
+                self._set_wing_open("cfg", True, animate=False)
+            else:
+                self._hide_wing_immediate("cfg")
+                self.active_tab = "cfg"
+        else:
+            if self._wing_open.get("cfg") or self._wings["cfg"].visible:
+                self._set_wing_open("cfg", False, animate=False)
+            if self.active_tab == "cfg":
+                self.active_tab = "home"
+
+    def _update_nochi_bar(self):
+        media_playing = bool(
+            self.show_media and (self._media_data or {}).get("status") == "playing"
+        )
+        try:
+            self.nochi_mgr.update_data(
+                self.sys_data, self.agents_data,
+                self.devices_data, self._pulse_phase,
+                media_playing=media_playing,
+                media_phase=self._media_eq_phase,
+            )
+        except TypeError:
+            try:
+                self.nochi_mgr.update_data(
+                    self.sys_data, self.agents_data,
+                    self.devices_data, self._pulse_phase,
+                    media_playing=media_playing,
+                )
+            except TypeError:
+                self.nochi_mgr.update_data(
+                    self.sys_data, self.agents_data,
+                    self.devices_data, self._pulse_phase,
+                )
+        if media_playing and not self._is_open and not self._animating:
+            if self._media_eq_job is None and self._alive:
+                self._media_eq_job = self.root.after(55, self._media_eq_tick)
+        elif self._media_eq_job is not None:
+            try:
+                self.root.after_cancel(self._media_eq_job)
+            except Exception:
+                pass
+            self._media_eq_job = None
+
+    def _media_eq_tick(self):
+        self._media_eq_job = None
+        if not self._alive or self._is_open or self._animating:
+            return
+        media_playing = bool(
+            self.show_media and (self._media_data or {}).get("status") == "playing"
+        )
+        if not media_playing:
+            return
+        self._media_eq_phase = (self._media_eq_phase + 1) % 24
+        self._update_nochi_bar()
+
+    def _on_escape(self, _event=None):
+        if not self._is_open or self._animating:
+            return
+        any_wing = bool(self._wing_open.get("media") or self._wing_open.get("cfg"))
+        if any_wing:
+            for side in ("media", "cfg"):
+                if self._wing_open.get(side):
+                    self._set_wing_open(side, False, animate=True)
+            return
+        if self.active_tab in ("cfg", "media"):
+            self._switch_tab("home", animate=True)
+        else:
+            self.collapse_to_nochi()
 
     # -----------------------------------------------------------------------
     # TK error
@@ -959,23 +1210,25 @@ class NochiApp:
             except Exception:
                 pass
 
-        # Starting rect from resting Nochi bar
+        # Starting rect from resting Dynamic Island bar
         nx, ny, nw, nh = self.nochi_mgr.get_nochi_rect(mon_dict)
 
         # Pre-render ONCE at exact target dimensions before showing
+        if self.active_tab == "media" and not self.show_media:
+            self.active_tab = "home"
         win11 = is_win11()
         target_w = max(480, min(self.panel_w, mr - ml - 40))
         target_x = ml + (mr - ml - target_w) // 2
-        top_inset = _DWM_TOP_HIDE if (win11 and not has_monitor_above(target_x, ny, target_w, _DWM_TOP_HIDE)) else 0
-        self._panel_top_inset = top_inset
+        top_inset = 0
+        self._panel_top_inset = 0
         self._canvas_w = target_w
         self._scroll_y = 0
         self._render()
-        max_h    = max(120, wb - mt - 24)
-        vis_h    = max(120, min(max(0, self._content_h - top_inset), max_h))
+        win_y    = mt + _ISLAND_TOP_GAP
+        max_h    = max(120, wb - (mt + _ISLAND_TOP_GAP) - 16)
+        vis_h    = max(120, min(max(0, self._content_h), max_h))
         target_h = vis_h
-        win_y    = ny - top_inset
-        win_h    = target_h + top_inset
+        win_h    = target_h
 
         self._canvas_h = win_h
         self._ensure_batt_initial()
@@ -1028,20 +1281,19 @@ class NochiApp:
         eval_expand = style["eval_expand"]
         a_end   = self.opacity
         a_start = min(a_end, style["expand_a_start"])
-        r_start = 15
-        r_end   = _DWM_PANEL_R
+        r_start = max(12, nh // 2)
+        r_end   = 12
 
         def _on_expand_frame(progress):
             ew, eh, ea, er = eval_expand(progress)
             cur_w = max(nw, min(target_w, int(round(nw + (target_w - nw) * ew))))
-            cur_vis_h = max(nh, min(target_h, int(round(nh + (target_h - nh) * eh))))
-            cur_h = cur_vis_h + top_inset
+            cur_h = max(nh, min(target_h, int(round(nh + (target_h - nh) * eh))))
             cur_a = int(max(12, min(255, (a_start + (a_end - a_start) * ea) * 255)))
-            cur_r = max(_DWM_PANEL_R, min(24, int(round(r_start + (r_end - r_start) * er))))
+            cur_r = max(12, min(24, int(round(r_start + (r_end - r_start) * er))))
             left_clip = max(0, (target_w - cur_w) // 2)
-            apply_top_flush_region(
-                hwnd, cur_w, cur_h, bottom_radius=cur_r,
-                set_dwm=False, redraw=False, left_x=left_clip,
+            apply_island_region(
+                hwnd, cur_w, cur_h, radius=cur_r,
+                redraw=False, left_x=left_clip,
             )
             u32.SetLayeredWindowAttributes(hwnd, 0, cur_a, 0x02)
 
@@ -1069,9 +1321,9 @@ class NochiApp:
                     corner_pref=2,
                 )
             else:
-                apply_top_flush_region(
-                    hwnd, target_w, win_h, bottom_radius=12,
-                    set_dwm=False, redraw=True,
+                apply_island_region(
+                    hwnd, target_w, win_h, radius=14,
+                    redraw=True,
                 )
         self.canvas.config(scrollregion=(0, 0, target_w, max(self._content_h, win_h)))
         if self._dirty_while_anim:
@@ -1081,27 +1333,842 @@ class NochiApp:
             self._render()
             if do_fit:
                 self._fit_panel_size()
+        if self.active_tab == "media" and self.show_media:
+            self._trigger_media_poll_soon(60)
         log_line(f"expand_from_nochi done x={target_x} y={win_y} w={target_w} h={win_h} inset={top_inset}")
 
+    def _apply_window_height(self, tw, th, tx=None, win_y=None, apply_rgn=True):
+        """Smoothly update panel window height during Dynamic Island transitions."""
+        self._canvas_h = th
+        try:
+            self.canvas.config(width=tw, height=th)
+            if tx is not None and win_y is not None:
+                self._panel.geometry(f"{tw}x{th}+{tx}+{win_y}")
+                if self._panel_hwnd:
+                    u32.SetWindowPos(
+                        self._panel_hwnd, HWND_TOPMOST,
+                        tx, win_y, tw, th,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                    if apply_rgn and not is_win11():
+                        apply_island_region(
+                            self._panel_hwnd, tw, th, radius=14,
+                            redraw=True,
+                        )
+            else:
+                self._panel.geometry(f"{tw}x{th}")
+        except Exception:
+            pass
+
+    def _release_slide_timer(self):
+        if self._slide_timer_active:
+            self._slide_timer_active = False
+            if winmm:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+
+    def _cancel_slide(self):
+        if self._slide_anim_id is not None:
+            try:
+                self.root.after_cancel(self._slide_anim_id)
+            except Exception:
+                pass
+            self._slide_anim_id = None
+        self._slide_busy = False
+        self._release_slide_timer()
+
+    # -----------------------------------------------------------------------
+    # Companion Side Pop-Out Wings (Left MEDIA Wing + Right CFG Wing)
+    # -----------------------------------------------------------------------
+    def _release_wing_timer(self, wing):
+        if wing.timer_active:
+            wing.timer_active = False
+            if winmm:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+
+    def _cancel_wing_anim(self, side):
+        wing = self._wings.get(side)
+        if wing is None:
+            return
+        if wing.anim_id is not None:
+            try:
+                self.root.after_cancel(wing.anim_id)
+            except Exception:
+                pass
+            wing.anim_id = None
+        wing.anim_busy = False
+        self._release_wing_timer(wing)
+
+    def _any_wing_animating(self):
+        return any(w.anim_busy for w in self._wings.values())
+
+    def _apply_wing_dwm(self, wing):
+        whwnd = wing.ensure_hwnd()
+        if not whwnd:
+            return
+        try:
+            apply_toolwindow_style(whwnd)
+            if is_win11():
+                u32.SetWindowRgn(whwnd, 0, True)
+                apply_win11_dwm(
+                    whwnd,
+                    border_hex=self.pal["border"],
+                    rounded=True,
+                    corner_pref=2,
+                )
+            else:
+                apply_island_region(
+                    whwnd, wing.width, wing.height, radius=14,
+                    redraw=True,
+                )
+        except Exception:
+            pass
+
+    def _wing_geometry(self, side):
+        """Compute floating geometry for left MEDIA wing or right CFG wing."""
+        if not self._active_mon:
+            def_w = _MEDIA_WING_W if side == "media" else _CFG_WING_W
+            return {
+                "can_pop": False,
+                "wing_w": def_w,
+                "x_open": 0,
+                "x_start": 0,
+                "win_y": _ISLAND_TOP_GAP,
+                "max_h": 760,
+                "main_x": 0,
+                "main_w": max(480, int(self._canvas_w)),
+            }
+        ml, mt, mr, _ = self._active_mon["monitor"]
+        _, _, _, wb = self._active_mon["work"]
+        main_w = max(480, min(self.panel_w, mr - ml - 40))
+        main_x = ml + (mr - ml - main_w) // 2
+        win_y = mt + _ISLAND_TOP_GAP
+        max_h = max(120, wb - win_y - 16)
+        if side == "media":
+            left_room = (main_x - ml) - _WING_GAP
+            can_pop = (left_room >= 308)
+            wing_w = min(_MEDIA_WING_W, max(300, left_room - 8)) if can_pop else _MEDIA_WING_W
+            x_open = main_x - _WING_GAP - wing_w
+            x_start = main_x
+        else:
+            right_room = (mr - (main_x + main_w)) - _WING_GAP
+            can_pop = (right_room >= 348)
+            wing_w = min(_CFG_WING_W, max(340, right_room - 8)) if can_pop else _CFG_WING_W
+            x_open = main_x + main_w + _WING_GAP
+            x_start = main_x + main_w - wing_w
+        main_h = max(240, min(int(self._canvas_h), int(max_h)))
+        return {
+            "can_pop": can_pop,
+            "wing_w": int(wing_w),
+            "x_open": int(x_open),
+            "x_start": int(x_start),
+            "win_y": int(win_y),
+            "max_h": int(max_h),
+            "main_x": int(main_x),
+            "main_w": int(main_w),
+            "main_h": int(main_h),
+        }
+
+    def _hide_wing_immediate(self, side):
+        self._cancel_wing_anim(side)
+        self._wing_open[side] = False
+        wing = self._wings.get(side)
+        if wing is None:
+            return
+        wing.visible = False
+        try:
+            wing.win.withdraw()
+        except Exception:
+            pass
+
+    def _hide_all_wings_immediate(self):
+        for side in ("media", "cfg"):
+            self._hide_wing_immediate(side)
+
+    def _render_media_wing_content(self, W, pad):
+        return self._render_media_page(
+            8, W, pad, ox=0, page_tag="wing_media", register_hb=True, is_wing=True,
+        )
+
+    def _render_cfg_wing_content(self, W, pad):
+        return self._render_cfg_page(
+            8, W, pad, ox=0, page_tag="wing_cfg", register_hb=True, is_wing=True,
+        )
+
+    def _ensure_wing(self, side):
+        if side not in ("media", "cfg") or not self._alive:
+            return None
+        wing = self._wings.get(side)
+        if wing is not None and wing.is_alive():
+            return wing
+        try:
+            if wing is not None:
+                self._release_wing_timer(wing)
+            wing = _SideWing(self, side)
+            self._wings[side] = wing
+            return wing
+        except Exception:
+            return None
+
+    def _render_wing(self, side, width=None, max_h=None):
+        """Render companion wing canvas and return fitted pixel height."""
+        if not self._alive:
+            return 0
+        wing = self._ensure_wing(side)
+        if wing is None:
+            return 0
+        g = self._wing_geometry(side)
+        W = int(width if width is not None else g["wing_w"])
+        mh = int(max_h if max_h is not None else g["max_h"])
+        pad = 10
+        p = self.pal
+        prev_h = wing.height
+
+        orig_canvas = self.canvas
+        orig_refs = self._photo_refs
+        orig_hbs = self._hitboxes
+        orig_sldr = self._slider_box
+        orig_vol = self._vol_slider_box
+        orig_seek = self._seek_slider_box
+        orig_app_vols = self._app_vol_sliders
+
+        wing.photo_refs = []
+        wing.hitboxes = []
+        wing.slider_box = None
+        wing.vol_slider_box = None
+        wing.seek_slider_box = None
+        wing.app_vol_sliders = []
+
+        self.canvas = wing.canvas
+        self._photo_refs = wing.photo_refs
+        self._hitboxes = wing.hitboxes
+        self._slider_box = None
+        self._vol_slider_box = None
+        self._seek_slider_box = None
+        self._app_vol_sliders = []
+        try:
+            wing.win.configure(bg=p["bg"])
+            wing.canvas.configure(bg=p["bg"])
+            wing.canvas.delete("all")
+            if side == "media":
+                end_y = self._render_media_wing_content(W, pad)
+            else:
+                end_y = self._render_cfg_wing_content(W, pad)
+            target_h = max(int(end_y), int(g.get("main_h", self._canvas_h)))
+            wing_h = max(120, min(target_h, mh))
+            wing.width = W
+            wing.height = wing_h
+            wing.canvas.config(width=W, height=wing_h)
+            bg_rect = wing.canvas.create_rectangle(0, 0, W, wing_h, fill=p["bg"], outline="")
+            wing.canvas.tag_lower(bg_rect)
+            wing.slider_box = self._slider_box
+            wing.vol_slider_box = self._vol_slider_box
+            wing.seek_slider_box = self._seek_slider_box
+            wing.app_vol_sliders = list(self._app_vol_sliders)
+        finally:
+            self.canvas = orig_canvas
+            self._photo_refs = orig_refs
+            self._hitboxes = orig_hbs
+            self._slider_box = orig_sldr
+            self._vol_slider_box = orig_vol
+            self._seek_slider_box = orig_seek
+            self._app_vol_sliders = orig_app_vols
+
+        if wing.visible and not wing.anim_busy and wing.height != prev_h:
+            try:
+                wing.win.geometry(f"{wing.width}x{wing.height}{wing.x:+d}{wing.y:+d}")
+                whwnd = wing.ensure_hwnd()
+                if whwnd:
+                    z_after = self._panel_hwnd if self._panel_hwnd else HWND_TOPMOST
+                    u32.SetWindowPos(
+                        whwnd, z_after, wing.x, wing.y, wing.width, wing.height,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                    if not is_win11():
+                        apply_island_region(whwnd, wing.width, wing.height, radius=14, redraw=True)
+            except Exception:
+                pass
+        return wing.height
+
+    def _render_all_open(self):
+        """Re-render Main Dynamic Island and any open companion wings in sync."""
+        self._render()
+        for side in ("media", "cfg"):
+            if self._wing_open.get(side):
+                self._render_wing(side)
+
+    def _reposition_open_wings(self):
+        """Keep open companion wings anchored 10px outside main island after width/layout changes."""
+        if not self._is_open or self._animating:
+            return
+        z_after = self._panel_hwnd if self._panel_hwnd else HWND_TOPMOST
+        for side in ("media", "cfg"):
+            if not self._wing_open.get(side):
+                continue
+            wing = self._ensure_wing(side)
+            if wing is None:
+                continue
+            g = self._wing_geometry(side)
+            if not g["can_pop"]:
+                self._hide_wing_immediate(side)
+                if self.active_tab == "home":
+                    self.active_tab = side
+                    self._render()
+                continue
+            self._cancel_wing_anim(side)
+            wing_h = self._render_wing(side, width=g["wing_w"], max_h=g["max_h"])
+            wing.width = g["wing_w"]
+            wing.height = wing_h
+            wing.x = g["x_open"]
+            wing.y = g["win_y"]
+            wing.visible = True
+            try:
+                wing.win.geometry(f"{wing.width}x{wing.height}{wing.x:+d}{wing.y:+d}")
+                whwnd = wing.ensure_hwnd()
+                self._apply_wing_dwm(wing)
+                if whwnd:
+                    u32.SetWindowPos(
+                        whwnd, z_after, wing.x, wing.y, wing.width, wing.height,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                    u32.SetLayeredWindowAttributes(
+                        whwnd, 0, int(max(12, min(255, round(self.opacity * 255)))), 0x02,
+                    )
+                wing.win.attributes("-alpha", self.opacity)
+            except Exception:
+                pass
+
+    def _set_wing_open(self, side, want_open, animate=True):
+        """Slide a companion wing out from behind the Dynamic Island edge, or slide it back in."""
+        if side not in ("media", "cfg"):
+            return
+        if side == "media" and want_open and not self.show_media:
+            return
+        wing = self._ensure_wing(side) if want_open else self._wings.get(side)
+        if wing is None:
+            return
+        g = self._wing_geometry(side)
+
+        if want_open and not g["can_pop"]:
+            # Narrow screen fallback: switch tab inside main panel without clipping off-screen
+            self._hide_wing_immediate(side)
+            self._switch_tab(side, animate=animate)
+            return
+
+        if not want_open:
+            if not self._wing_open.get(side) and not wing.visible:
+                if self.active_tab == side:
+                    self._switch_tab("home", animate=animate)
+                return
+            self._cancel_wing_anim(side)
+            self._wing_open[side] = False
+            if self._is_open and not self._animating and not self._slide_busy:
+                self._render()
+            if (
+                not animate
+                or not wing.visible
+                or not self._is_open
+                or self._animating
+                or not self._alive
+            ):
+                self._hide_wing_immediate(side)
+                return
+
+            style = ANIM_STYLES.get(self.anim_style, ANIM_STYLES[_DEFAULT_ANIM_STYLE])
+            eval_collapse = style["eval_collapse"]
+            dur_map = {
+                "fluid_spring": 0.16,
+                "prom_silk": 0.15,
+                "m3_expressive": 0.17,
+                "hyper_crisp": 0.13,
+            }
+            dur = dur_map.get(self.anim_style, 0.16)
+            from_x = int(wing.x)
+            to_x = int(g["x_start"])
+            win_y = int(wing.y)
+            wing_w = int(wing.width)
+            wing_h = int(wing.height)
+            whwnd = wing.ensure_hwnd()
+            z_after = self._panel_hwnd if self._panel_hwnd else HWND_TOPMOST
+            a_start = self.opacity
+
+            wing.anim_busy = True
+            if winmm and not wing.timer_active:
+                try:
+                    winmm.timeBeginPeriod(1)
+                    wing.timer_active = True
+                except Exception:
+                    wing.timer_active = False
+
+            def _apply_close_frame(prog):
+                ew, _, ea, _ = eval_collapse(prog)
+                cur_x = int(round(from_x + (to_x - from_x) * ew))
+                cur_a = int(max(0, min(255, round(a_start * (1.0 - ea) * 255))))
+                wing.x = cur_x
+                if whwnd:
+                    u32.SetWindowPos(
+                        whwnd, z_after, cur_x, win_y, wing_w, wing_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                    u32.SetLayeredWindowAttributes(whwnd, 0, cur_a, 0x02)
+
+            def _finish_close():
+                wing.anim_id = None
+                wing.anim_busy = False
+                self._release_wing_timer(wing)
+                wing.visible = False
+                try:
+                    wing.win.withdraw()
+                except Exception:
+                    pass
+
+            t_start = time.perf_counter()
+            try:
+                _apply_close_frame(0.0)
+            except Exception:
+                pass
+
+            def _step_close():
+                wing.anim_id = None
+                if not self._alive or not self._is_open or not wing.anim_busy:
+                    _finish_close()
+                    return
+                try:
+                    elapsed = time.perf_counter() - t_start
+                    prog = 1.0 if dur <= 0 else min(1.0, max(0.0, elapsed / dur))
+                    _apply_close_frame(prog)
+                    if prog >= 1.0:
+                        _finish_close()
+                        return
+                    wing.anim_id = self.root.after(8, _step_close)
+                except Exception:
+                    _finish_close()
+
+            if dur <= 0:
+                _finish_close()
+            else:
+                wing.anim_id = self.root.after(8, _step_close)
+            return
+
+        # want_open == True and g["can_pop"] == True
+        tab_was_non_home = (self.active_tab != "home")
+        if tab_was_non_home:
+            self.active_tab = "home"
+            self._scroll_y = 0
+        self._cancel_wing_anim(side)
+        self._wing_open[side] = True
+        if self._is_open and not self._animating and not self._slide_busy:
+            self._render()
+            if tab_was_non_home:
+                self._fit_panel_size()
+
+        wing_w = int(g["wing_w"])
+        win_y = int(g["win_y"])
+        x_start = int(g["x_start"])
+        x_open = int(g["x_open"])
+        wing_h = self._render_wing(side, width=wing_w, max_h=g["max_h"])
+        wing.width = wing_w
+        wing.height = wing_h
+        wing.y = win_y
+        z_after = self._panel_hwnd if self._panel_hwnd else HWND_TOPMOST
+
+        if (
+            not animate
+            or not self._is_open
+            or self._animating
+            or not self._alive
+        ):
+            wing.x = x_open
+            if self._is_open and self._alive:
+                wing.visible = True
+                try:
+                    wing.win.geometry(f"{wing_w}x{wing_h}{x_open:+d}{win_y:+d}")
+                    wing.win.attributes("-alpha", 0.0)
+                    wing.win.deiconify()
+                    wing.win.attributes("-topmost", True)
+                    wing.win.update_idletasks()
+                    whwnd = wing.ensure_hwnd()
+                    self._apply_wing_dwm(wing)
+                    if whwnd:
+                        u32.SetWindowPos(
+                            whwnd, z_after, x_open, win_y, wing_w, wing_h,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        )
+                        u32.SetLayeredWindowAttributes(
+                            whwnd, 0, int(max(12, min(255, round(self.opacity * 255)))), 0x02,
+                        )
+                    wing.win.attributes("-alpha", self.opacity)
+                except Exception:
+                    pass
+            if side == "media" and self.show_media:
+                self._trigger_media_poll_soon(50)
+            return
+
+        style = ANIM_STYLES.get(self.anim_style, ANIM_STYLES[_DEFAULT_ANIM_STYLE])
+        eval_expand = style["eval_expand"]
+        dur_map = {
+            "fluid_spring": 0.20,
+            "prom_silk": 0.19,
+            "m3_expressive": 0.21,
+            "hyper_crisp": 0.16,
+        }
+        dur = dur_map.get(self.anim_style, 0.20)
+        a_end = self.opacity
+        a_start = min(a_end, 0.05)
+
+        wing.x = x_start
+        wing.visible = True
+        wing.anim_busy = True
+        if winmm and not wing.timer_active:
+            try:
+                winmm.timeBeginPeriod(1)
+                wing.timer_active = True
+            except Exception:
+                wing.timer_active = False
+
+        whwnd = None
+        try:
+            wing.win.geometry(f"{wing_w}x{wing_h}{x_start:+d}{win_y:+d}")
+            wing.win.attributes("-alpha", 0.0)
+            wing.win.deiconify()
+            wing.win.attributes("-topmost", True)
+            wing.win.update_idletasks()
+            whwnd = wing.ensure_hwnd()
+            self._apply_wing_dwm(wing)
+            if whwnd:
+                u32.SetWindowPos(
+                    whwnd, z_after, x_start, win_y, wing_w, wing_h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+                u32.SetLayeredWindowAttributes(
+                    whwnd, 0, int(max(12, min(255, round(a_start * 255)))), 0x02,
+                )
+        except Exception:
+            whwnd = wing.hwnd
+
+        def _apply_open_frame(prog):
+            ew, _, ea, _ = eval_expand(prog)
+            cur_x = int(round(x_start + (x_open - x_start) * ew))
+            cur_a = int(max(12, min(255, round((a_start + (a_end - a_start) * ea) * 255))))
+            wing.x = cur_x
+            if whwnd:
+                u32.SetWindowPos(
+                    whwnd, z_after, cur_x, win_y, wing_w, wing_h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+                u32.SetLayeredWindowAttributes(whwnd, 0, cur_a, 0x02)
+
+        def _finish_open():
+            wing.anim_id = None
+            wing.anim_busy = False
+            self._release_wing_timer(wing)
+            if not self._alive or not self._is_open or not self._wing_open.get(side):
+                self._hide_wing_immediate(side)
+                return
+            wing.x = x_open
+            try:
+                wing.win.geometry(f"{wing_w}x{wing_h}{x_open:+d}{win_y:+d}")
+                wing.win.attributes("-alpha", self.opacity)
+                self._apply_wing_dwm(wing)
+                if whwnd:
+                    u32.SetWindowPos(
+                        whwnd, z_after, x_open, win_y, wing_w, wing_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                    u32.SetLayeredWindowAttributes(
+                        whwnd, 0, int(max(12, min(255, round(self.opacity * 255)))), 0x02,
+                    )
+            except Exception:
+                pass
+            if side == "media" and self.show_media:
+                self._trigger_media_poll_soon(50)
+
+        t_start = time.perf_counter()
+        try:
+            _apply_open_frame(0.0)
+        except Exception:
+            pass
+
+        def _step_open():
+            wing.anim_id = None
+            if not self._alive or not self._is_open or not wing.anim_busy:
+                self._release_wing_timer(wing)
+                wing.anim_busy = False
+                return
+            try:
+                elapsed = time.perf_counter() - t_start
+                prog = 1.0 if dur <= 0 else min(1.0, max(0.0, elapsed / dur))
+                _apply_open_frame(prog)
+                if prog >= 1.0:
+                    _finish_open()
+                    return
+                wing.anim_id = self.root.after(8, _step_open)
+            except Exception:
+                _finish_open()
+
+        if dur <= 0:
+            _finish_open()
+        else:
+            wing.anim_id = self.root.after(8, _step_open)
+
+    def _toggle_wing(self, side, animate=True):
+        """Toggle left MEDIA wing or right CFG wing (falls back to in-panel tab on narrow monitors)."""
+        if side not in ("media", "cfg"):
+            return
+        if side == "media" and not self.show_media:
+            return
+        is_currently_open = bool(self._wing_open.get(side) or self.active_tab == side)
+        self._set_wing_open(side, not is_currently_open, animate=animate)
+
+    def _close_all_wings_to_home(self, animate=True):
+        """Close all open side wings and ensure main Dynamic Island displays HOME."""
+        for side in ("media", "cfg"):
+            if self._wing_open.get(side) or self._wings[side].visible:
+                self._set_wing_open(side, False, animate=animate)
+        if self.active_tab != "home":
+            self._switch_tab("home", animate=animate)
+
+    def _on_header_nav(self, direction):
+        """Handle header [<] (-1) and [>] (+1) wing toggle buttons."""
+        if int(direction) < 0:
+            if self.show_media:
+                self._toggle_wing("media", animate=True)
+            else:
+                self._toggle_wing("cfg", animate=True)
+        else:
+            self._toggle_wing("cfg", animate=True)
+
+    def _is_point_in_active_ui(self, cx, cy):
+        """Return True if cursor (cx, cy) lies inside main panel, resting bar, or any open wing + 10px bridge."""
+        mon_top = self._active_mon["monitor"][1] if self._active_mon else None
+        rc = get_hwnd_rect(self._panel_hwnd)
+        if rc:
+            xl, yt, xr, yb = rc
+            top_guard = min(yt, mon_top) if mon_top is not None else (yt - _ISLAND_TOP_GAP)
+            if xl - 6 <= cx <= xr + 6 and top_guard <= cy <= yb + 6:
+                return True
+        if self._active_mon:
+            nx, ny, nw, nh = self.nochi_mgr.get_nochi_rect(self._active_mon)
+            nochi_top = min(ny, mon_top) if mon_top is not None else (ny - _ISLAND_TOP_GAP)
+            if nx - 6 <= cx <= nx + nw + 6 and nochi_top <= cy <= ny + nh + 6:
+                return True
+        for side in ("media", "cfg"):
+            wing = self._wings.get(side)
+            if wing is None or not (self._wing_open.get(side) or wing.visible):
+                continue
+            wrc = get_hwnd_rect(wing.hwnd) if wing.hwnd else None
+            if wrc:
+                wxl, wyt, wxr, wyb = wrc
+            else:
+                wxl, wyt, wxr, wyb = wing.x, wing.y, wing.x + wing.width, wing.y + wing.height
+            w_top = min(wyt, mon_top) if mon_top is not None else (wyt - _ISLAND_TOP_GAP)
+            if side == "media":
+                bridge_r = rc[0] + 6 if rc else (wxr + _WING_GAP + 6)
+                if wxl - 6 <= cx <= max(wxr + 6, bridge_r) and w_top <= cy <= wyb + 6:
+                    return True
+            else:
+                bridge_l = rc[2] - 6 if rc else (wxl - _WING_GAP - 6)
+                if min(wxl - 6, bridge_l) <= cx <= wxr + 6 and w_top <= cy <= wyb + 6:
+                    return True
+        return False
+
+    def _cycle_tab(self, delta):
+        """Cycle active tab forward/backward across enabled tabs."""
+        tabs = _TAB_ORDER if self.show_media else ("home", "cfg")
+        if not tabs:
+            return
+        cur = self.active_tab if self.active_tab in tabs else "home"
+        next_tab = tabs[(tabs.index(cur) + int(delta)) % len(tabs)]
+        self._switch_tab(next_tab, animate=True)
+
+    def _switch_tab(self, target_tab, animate=True):
+        """Dynamic Island Pop-Out Spring Morph transition between MEDIA / HOME / CFG."""
+        if target_tab not in _TAB_ORDER:
+            return
+        if target_tab == "media" and not self.show_media:
+            target_tab = "home"
+        if target_tab == self.active_tab and not self._slide_busy:
+            return
+
+        # Cancel any in-flight pop-out animation cleanly (never overlap)
+        if self._slide_busy or self._slide_anim_id is not None:
+            self._cancel_slide()
+
+        start_h = max(120, int(self._canvas_h))
+        win11 = is_win11()
+
+        # Set target tab immediately and render cleanly to compute exact target_h
+        self.active_tab = target_tab
+        self._scroll_y = 0
+        self._panel_top_inset = 0
+
+        target_x = None
+        win_y = None
+        if self._active_mon:
+            ml_a, mt_a, mr_a, _ = self._active_mon["monitor"]
+            _, _, _, wb_a = self._active_mon["work"]
+            target_w = max(480, min(self.panel_w, mr_a - ml_a - 40))
+            target_x = ml_a + (mr_a - ml_a - target_w) // 2
+            win_y = mt_a + _ISLAND_TOP_GAP
+            max_h = max(120, wb_a - (mt_a + _ISLAND_TOP_GAP) - 16)
+        else:
+            target_w = max(480, int(self._canvas_w))
+            max_h = 760
+
+        self._canvas_w = target_w
+        self._render()
+        target_h = max(120, min(max(0, int(self._content_h)), max_h))
+
+        hwnd = self._panel_hwnd
+        if (
+            not animate
+            or not self._is_open
+            or self._animating
+            or not self._alive
+        ):
+            if self._is_open and not self._animating:
+                try:
+                    self._panel.attributes("-alpha", self.opacity)
+                except Exception:
+                    pass
+                self._fit_panel_size()
+            if target_tab == "media" and self.show_media:
+                self._trigger_media_poll_soon(50)
+            return
+
+        style = ANIM_STYLES.get(self.anim_style, ANIM_STYLES[_DEFAULT_ANIM_STYLE])
+        eval_expand = style["eval_expand"]
+        dur_map = {
+            "fluid_spring": 0.19,
+            "prom_silk": 0.18,
+            "m3_expressive": 0.20,
+            "hyper_crisp": 0.17,
+        }
+        dur = dur_map.get(self.anim_style, 0.19)
+
+        w_start = max(320, target_w - 28)
+        a_end = self.opacity
+        a_start = min(a_end, max(0.72, a_end - 0.18))
+        r_start = 18
+        r_end = 12
+
+        self._slide_busy = True
+        if winmm and not self._slide_timer_active:
+            try:
+                winmm.timeBeginPeriod(1)
+                self._slide_timer_active = True
+            except Exception:
+                self._slide_timer_active = False
+
+        if hwnd and win11:
+            apply_win11_dwm(hwnd, rounded=False, corner_pref=1)
+
+        try:
+            self.canvas.config(scrollregion=(0, 0, target_w, max(start_h, target_h, int(self._content_h))))
+        except Exception:
+            pass
+
+        state = {"last_h": start_h}
+
+        def _apply_pop_frame(prog):
+            ew, eh, ea, er = eval_expand(prog)
+            cur_w = max(w_start, min(target_w, int(round(w_start + (target_w - w_start) * ew))))
+            cur_h = max(120, int(round(start_h + (target_h - start_h) * eh)))
+            cur_a = int(max(12, min(255, round((a_start + (a_end - a_start) * ea) * 255))))
+            cur_r = max(r_end, min(r_start, int(round(r_start + (r_end - r_start) * er))))
+            left_clip = max(0, (target_w - cur_w) // 2)
+            if cur_h != state["last_h"]:
+                self._apply_window_height(target_w, cur_h, target_x, win_y, apply_rgn=False)
+                state["last_h"] = cur_h
+            if hwnd:
+                apply_island_region(
+                    hwnd, cur_w, cur_h, radius=cur_r,
+                    redraw=False, left_x=left_clip,
+                )
+                u32.SetLayeredWindowAttributes(hwnd, 0, cur_a, 0x02)
+
+        def _finish():
+            self._slide_anim_id = None
+            self._slide_busy = False
+            self._release_slide_timer()
+            if not self._alive:
+                return
+            self._scroll_y = 0
+            self._dirty_while_anim = False
+            self._fit_while_anim = False
+            try:
+                self._panel.attributes("-alpha", self.opacity)
+            except Exception:
+                pass
+            if hwnd:
+                if win11:
+                    u32.SetWindowRgn(hwnd, 0, True)
+                    apply_win11_dwm(
+                        hwnd,
+                        border_hex=self.pal["border"],
+                        rounded=True,
+                        corner_pref=2,
+                    )
+                else:
+                    apply_island_region(
+                        hwnd, target_w, target_h, radius=14,
+                        redraw=True,
+                    )
+            if self._is_open and not self._animating:
+                self._fit_panel_size()
+            if target_tab == "media" and self.show_media:
+                self._trigger_media_poll_soon(50)
+
+        t_start = time.perf_counter()
+        try:
+            _apply_pop_frame(0.0)
+        except Exception:
+            pass
+
+        def _step():
+            self._slide_anim_id = None
+            if not self._alive or not self._is_open or not self._slide_busy:
+                self._release_slide_timer()
+                self._slide_busy = False
+                return
+            try:
+                elapsed = time.perf_counter() - t_start
+                prog = 1.0 if dur <= 0 else min(1.0, max(0.0, elapsed / dur))
+                _apply_pop_frame(prog)
+                if prog >= 1.0:
+                    _finish()
+                    return
+                self._slide_anim_id = self.root.after(8, _step)
+            except Exception:
+                _finish()
+
+        if dur <= 0:
+            _finish()
+        else:
+            self._slide_anim_id = self.root.after(8, _step)
+
     def _fit_panel_size(self):
-        """Re-center and resize expanded Dynamic Island after CFG/width/section changes."""
-        if not self._is_open or self._animating or not self._active_mon:
+        """Re-center and resize expanded floating Dynamic Island after CFG/width/section changes."""
+        if not self._is_open or self._animating or self._slide_busy or not self._active_mon:
             return
         win11 = is_win11()
         ml, mt, mr, mb = self._active_mon["monitor"]
         _, _, _, wb = self._active_mon["work"]
         tw = max(480, min(self.panel_w, mr - ml - 40))
         tx = ml + (mr - ml - tw) // 2
-        top_inset = _DWM_TOP_HIDE if (win11 and not has_monitor_above(tx, mt, tw, _DWM_TOP_HIDE)) else 0
-        inset_changed = (top_inset != self._panel_top_inset)
-        self._panel_top_inset = top_inset
+        inset_changed = (self._panel_top_inset != 0)
+        self._panel_top_inset = 0
         if tw != self._canvas_w or inset_changed:
             self._canvas_w = tw
             self._render()
-        max_h = max(120, wb - mt - 24)
-        vis_h = max(120, min(max(0, self._content_h - top_inset), max_h))
-        th = vis_h + top_inset
-        win_y = mt - top_inset
+        win_y = mt + _ISLAND_TOP_GAP
+        max_h = max(120, wb - (mt + _ISLAND_TOP_GAP) - 16)
+        th = max(120, min(max(0, self._content_h), max_h))
         if th != self._canvas_h or tw != self._canvas_w:
             self._canvas_w = tw
             self._canvas_h = th
@@ -1122,22 +2189,26 @@ class NochiApp:
                     corner_pref=2,
                 )
             else:
-                apply_top_flush_region(
-                    self._panel_hwnd, tw, th, bottom_radius=12,
-                    set_dwm=False, redraw=True,
+                apply_island_region(
+                    self._panel_hwnd, tw, th, radius=14,
+                    redraw=True,
                 )
         self._scroll_y = max(0, min(self._scroll_y, max(0, self._content_h - th)))
         self._render()
+        self._reposition_open_wings()
 
     # -----------------------------------------------------------------------
     # 5. MORPH ANIMATION -- collapse
     # -----------------------------------------------------------------------
     def collapse_to_nochi(self):
-        """VSync-locked morph back upward / inward to Nochi, then shows resting Nochi bar."""
+        """VSync-locked morph back upward / inward to floating Dynamic Island bar."""
         if not self._is_open and not self._animating:
             return
         if self._animating:
             return
+        self._hide_all_wings_immediate()
+        if self._slide_busy or self._slide_anim_id is not None:
+            self._cancel_slide()
         if self._anim_job:
             self.root.after_cancel(self._anim_job)
             self._anim_job = None
@@ -1149,16 +2220,13 @@ class NochiApp:
 
         self._dirty_while_anim = False
         self._fit_while_anim = False
-        self.nochi_mgr.update_data(
-            self.sys_data, self.agents_data,
-            self.devices_data, self._pulse_phase,
-        )
+        self._update_nochi_bar()
         nx, ny, nw, nh = self.nochi_mgr.get_nochi_rect(mon_dict)
 
-        top_inset = self._panel_top_inset
+        self._panel_top_inset = 0
         tw = max(480, self._canvas_w)
-        th = max(120 + top_inset, self._canvas_h)
-        end_h = nh + top_inset
+        th = max(120, self._canvas_h)
+        end_h = nh
         hwnd = self._panel_hwnd
 
         self._animating = True
@@ -1173,19 +2241,19 @@ class NochiApp:
         eval_collapse = style["eval_collapse"]
         a_start = self.opacity
         a_end   = min(a_start, style["collapse_a_end"])
-        r_start = _DWM_PANEL_R
-        r_end   = 15
+        r_start = 12
+        r_end   = max(12, nh // 2)
 
         def _on_collapse_frame(progress):
             ew, eh, ea, er = eval_collapse(progress)
             w = max(nw, min(tw, int(round(tw + (nw - tw) * ew))))
             h = max(end_h, min(th, int(round(th + (end_h - th) * eh))))
             a = int(max(12, min(255, (a_start + (a_end - a_start) * ea) * 255)))
-            r = max(_DWM_PANEL_R, min(24, int(round(r_start + (r_end - r_start) * er))))
+            r = max(12, min(24, int(round(r_start + (r_end - r_start) * er))))
             left_clip = max(0, (tw - w) // 2)
-            apply_top_flush_region(
-                hwnd, w, h, bottom_radius=r,
-                set_dwm=False, redraw=False, left_x=left_clip,
+            apply_island_region(
+                hwnd, w, h, radius=r,
+                redraw=False, left_x=left_clip,
             )
             u32.SetLayeredWindowAttributes(hwnd, 0, a, 0x02)
 
@@ -1199,10 +2267,7 @@ class NochiApp:
         if self._dirty_while_anim:
             self._dirty_while_anim = False
             self._fit_while_anim = False
-            self.nochi_mgr.update_data(
-                self.sys_data, self.agents_data,
-                self.devices_data, self._pulse_phase,
-            )
+            self._update_nochi_bar()
         try:
             if hwnd:
                 u32.SetWindowRgn(hwnd, 0, False)
@@ -1519,11 +2584,43 @@ class NochiApp:
                     self._trigger_batt_poll(force=True, reason="tray")
                 elif cmd == "autostart":
                     self._toggle_autostart(None)
+                elif cmd == "media_refresh_soon":
+                    self._trigger_media_poll_soon(120)
                 elif cmd == "quit":
                     self._quit()
                     return
         except queue.Empty:
             pass
+
+        # Drain background media poll queue on UI thread
+        md_latest = None
+        md_got = False
+        try:
+            while True:
+                md_latest = self._media_queue.get_nowait()
+                md_got = True
+        except queue.Empty:
+            pass
+        if md_got:
+            self._media_busy = False
+            if isinstance(md_latest, dict):
+                merged_md = dict(_DEFAULT_MEDIA_DATA)
+                merged_md.update(md_latest)
+                if self._drag_target == "vol" and self._media_data:
+                    merged_md["vol"] = self._media_data.get("vol", merged_md["vol"])
+                    merged_md["muted"] = self._media_data.get("muted", merged_md["muted"])
+                prev_playing = (self._media_data or {}).get("status") == "playing"
+                self._media_data = merged_md
+                new_playing = merged_md.get("status") == "playing"
+                if self._is_open and not self._animating and not self._slide_busy:
+                    if self.active_tab == "media":
+                        self._render()
+                    if self._wing_open.get("media"):
+                        self._render_wing("media")
+                elif self._animating or self._slide_busy:
+                    self._dirty_while_anim = True
+                elif not self._is_open and (prev_playing != new_playing or new_playing):
+                    self._update_nochi_bar()
 
         # Drain background agents/battery/quota queues cleanly on UI thread
         ag_latest = None
@@ -1540,17 +2637,15 @@ class NochiApp:
                 pass
             self.agents_data = ag_latest
             self._handle_t3_quota_signals(ag_latest)
-            if self._is_open and not self._animating:
-                self._render()
-                self._fit_panel_size()
-            elif self._animating:
+            if self._is_open and not self._animating and not self._slide_busy:
+                if self.active_tab == "home":
+                    self._render()
+                    self._fit_panel_size()
+            elif self._animating or self._slide_busy:
                 self._dirty_while_anim = True
                 self._fit_while_anim = True
             elif not self._is_open:
-                self.nochi_mgr.update_data(
-                    self.sys_data, self.agents_data,
-                    self.devices_data, self._pulse_phase,
-                )
+                self._update_nochi_bar()
 
         batt_events = []
         try:
@@ -1580,23 +2675,22 @@ class NochiApp:
                     got_data = True
             if got_data:
                 new_conn = any(d.get("connected") for d in self.devices_data)
-                if self._is_open and not self._animating:
-                    self._render()
-                    if prev_conn != new_conn:
-                        self._fit_panel_size()
-                elif self._animating:
+                if self._is_open and not self._animating and not self._slide_busy:
+                    if self.active_tab == "home":
+                        self._render()
+                        if prev_conn != new_conn:
+                            self._fit_panel_size()
+                elif self._animating or self._slide_busy:
                     self._dirty_while_anim = True
                     if prev_conn != new_conn:
                         self._fit_while_anim = True
                 elif not self._is_open:
-                    self.nochi_mgr.update_data(
-                        self.sys_data, self.agents_data,
-                        self.devices_data, self._pulse_phase,
-                    )
+                    self._update_nochi_bar()
             elif busy_changed:
-                if self._is_open and not self._animating:
-                    self._render()
-                elif self._animating:
+                if self._is_open and not self._animating and not self._slide_busy:
+                    if self.active_tab == "home":
+                        self._render()
+                elif self._animating or self._slide_busy:
                     self._dirty_while_anim = True
 
         q_events = []
@@ -1672,10 +2766,11 @@ class NochiApp:
                 and not self._quota_hot_busy
             ):
                 self._schedule_pending_quota_flush(delay_ms=1000, preserve_later=True)
-            if q_changed and self._is_open and not self._animating:
-                self._render()
-                self._fit_panel_size()
-            elif q_changed and self._animating:
+            if q_changed and self._is_open and not self._animating and not self._slide_busy:
+                if self.active_tab == "home":
+                    self._render()
+                    self._fit_panel_size()
+            elif q_changed and (self._animating or self._slide_busy):
                 self._dirty_while_anim = True
                 self._fit_while_anim = True
 
@@ -1689,21 +2784,13 @@ class NochiApp:
             self._is_open
             and not self.pinned
             and not self._animating
+            and not self._slide_busy
+            and not self._any_wing_animating()
             and not self._dragging_slider
             and (time.monotonic() - self._opened_at) > 0.35
         ):
             cx, cy = get_cursor_pos()
-            rc = get_hwnd_rect(self._panel_hwnd)
-            inside_panel = False
-            if rc:
-                xl, yt, xr, yb = rc
-                vis_yt = yt + self._panel_top_inset
-                inside_panel = (xl - 6 <= cx <= xr + 6 and vis_yt <= cy <= yb + 6)
-            inside_nochi = False
-            if self._active_mon:
-                nx, ny, nw, nh = self.nochi_mgr.get_nochi_rect(self._active_mon)
-                inside_nochi = (nx - 6 <= cx <= nx + nw + 6 and ny <= cy <= ny + nh + 6)
-            inside = inside_panel or inside_nochi
+            inside = self._is_point_in_active_ui(cx, cy)
 
             if not self._engaged:
                 # Mode 1: Hover Peek (auto-collapse after 250ms continuous outside)
@@ -1725,7 +2812,14 @@ class NochiApp:
                 else:
                     try:
                         fg_hwnd = u32.GetForegroundWindow()
-                        if fg_hwnd and fg_hwnd != self._panel_hwnd:
+                        own_hwnds = {
+                            h for h in (
+                                self._panel_hwnd,
+                                self._wings["media"].hwnd,
+                                self._wings["cfg"].hwnd,
+                            ) if h
+                        }
+                        if fg_hwnd and fg_hwnd not in own_hwnds:
                             self._engaged = False
                             self.collapse_to_nochi()
                     except Exception:
@@ -1747,16 +2841,69 @@ class NochiApp:
                 "dn": dn, "up": up,
             }
             if not self._is_open and not self._animating:
-                self.nochi_mgr.update_data(
-                    self.sys_data, self.agents_data,
-                    self.devices_data, self._pulse_phase,
-                )
-            elif self._is_open and not self._animating:
+                self._update_nochi_bar()
+            elif self._is_open and not self._animating and not self._slide_busy:
                 self._render()
         except Exception as ex:
             log_line(f"poll_sys err: {ex}")
         interval = 1000 if self._is_open else 2000
         self.root.after(interval, self._poll_sys_tick)
+
+    def _trigger_media_poll_soon(self, delay_ms=120):
+        if not self._alive or not self.show_media or self.media_mon is None:
+            return
+        if self._media_poll_job is not None:
+            try:
+                self.root.after_cancel(self._media_poll_job)
+            except Exception:
+                pass
+            self._media_poll_job = None
+        try:
+            self._media_poll_job = self.root.after(max(10, int(delay_ms)), self._poll_media_tick)
+        except Exception:
+            self._media_poll_job = None
+
+    def _poll_media_tick(self):
+        self._media_poll_job = None
+        if not self._alive:
+            return
+        if self.show_media and self.media_mon is not None and not self._media_busy:
+            self._media_busy = True
+            def _worker():
+                try:
+                    snap = self.media_mon.poll()
+                    self._media_queue.put(snap if isinstance(snap, dict) else None)
+                except Exception as ex:
+                    log_line(f"poll_media err: {ex}")
+                    self._media_queue.put(None)
+            threading.Thread(target=_worker, daemon=True, name="NochiMediaPoll").start()
+        if not self.show_media:
+            interval = 3000
+        elif self._is_open and (self.active_tab == "media" or self._wing_open.get("media")):
+            interval = 1000
+        else:
+            interval = 3000
+        try:
+            self._media_poll_job = self.root.after(interval, self._poll_media_tick)
+        except Exception:
+            self._media_poll_job = None
+
+    def _media_action(self, method_name, *args):
+        mon = self.media_mon
+        if mon is None:
+            return
+        fn = getattr(mon, method_name, None)
+        if not callable(fn):
+            return
+        def _run_act():
+            try:
+                fn(*args)
+            except Exception as ex:
+                log_line(f"media_action {method_name} err: {ex}")
+            finally:
+                if self._alive:
+                    self._cmd_queue.put("media_refresh_soon")
+        threading.Thread(target=_run_act, daemon=True, name="NochiMediaAct").start()
 
     def _poll_agents_tick(self):
         if not self._alive:
@@ -1903,13 +3050,10 @@ class NochiApp:
             return
         self._pulse_phase = (self._pulse_phase + 1) % 60
         if not self._is_open and not self._animating:
-            self.nochi_mgr.update_data(
-                self.sys_data, self.agents_data,
-                self.devices_data, self._pulse_phase,
-            )
-        elif self._is_open and not self._animating:
+            self._update_nochi_bar()
+        elif self._is_open and not self._animating and not self._slide_busy:
             ag_cur = self.agents_data or {}
-            if ag_cur.get("run", 0) > 0 or ag_cur.get("done", 0) > 0:
+            if self.active_tab == "home" and (ag_cur.get("run", 0) > 0 or ag_cur.get("done", 0) > 0):
                 self._render()
         self.root.after(600, self._pulse_tick)
 
@@ -1924,6 +3068,13 @@ class NochiApp:
                     self._panel_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
+                for _ws in ("media", "cfg"):
+                    _w = self._wings.get(_ws)
+                    if _w is not None and _w.visible and _w.hwnd and not _w.anim_busy:
+                        u32.SetWindowPos(
+                            _w.hwnd, self._panel_hwnd, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        )
             except Exception:
                 pass
         self.root.after(1500, self._nochi_keep_topmost_tick)
@@ -2171,8 +3322,9 @@ class NochiApp:
             for a in self._known_accounts
             if a.get("email")
         }
-        if self._is_open and not self._animating:
-            self._render()
+        if self._is_open and not self._animating and not self._slide_busy:
+            if self.active_tab == "home":
+                self._render()
         self._start_quota_fetch("full")
 
     def _poll_account_slots_tick(self):
@@ -2203,10 +3355,11 @@ class NochiApp:
 
         self._quota_discovery_revision += 1
         self._merge_hot_quota_results(accs, [])
-        if self._is_open and not self._animating:
-            self._render()
-            self._fit_panel_size()
-        elif self._animating:
+        if self._is_open and not self._animating and not self._slide_busy:
+            if self.active_tab == "home":
+                self._render()
+                self._fit_panel_size()
+        elif self._animating or self._slide_busy:
             self._dirty_while_anim = self._fit_while_anim = True
 
         if self._quota_busy or self._quota_hot_busy:
@@ -2354,7 +3507,35 @@ class NochiApp:
         self._hitboxes.append((x1, y1, x2, y2, action))
         return None
 
-    def _draw_rrect(self, x1, y1, x2, y2, r, bg_hex, fill_hex, outline_hex="", target_c=None, photo_refs=None):
+    @staticmethod
+    def _fmt_mmss(sec):
+        try:
+            s = max(0, int(round(float(sec or 0.0))))
+        except Exception:
+            s = 0
+        h, rem = divmod(s, 3600)
+        m, ss = divmod(rem, 60)
+        if h > 0:
+            return f"{h}:{m:02d}:{ss:02d}"
+        return f"{m:02d}:{ss:02d}"
+
+    def _truncate_text(self, text, font, max_w):
+        txt = str(text or "").strip()
+        if not txt or max_w <= 12:
+            return ""
+        if self._measure_text(font, txt) <= max_w:
+            return txt
+        ell = "..."
+        lo, hi = 0, len(txt)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._measure_text(font, txt[:mid] + ell) <= max_w:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (txt[:lo].rstrip() + ell) if lo > 0 else ell
+
+    def _draw_rrect(self, x1, y1, x2, y2, r, bg_hex, fill_hex, outline_hex="", target_c=None, photo_refs=None, tags=None):
         c = target_c if target_c is not None else self.canvas
         refs = photo_refs if photo_refs is not None else self._photo_refs
         x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
@@ -2362,26 +3543,27 @@ class NochiApp:
         h = y2 - y1
         if w <= 0 or h <= 0:
             return
+        kw = {"tags": tags} if tags else {}
         if w <= 2 or h <= 2:
-            c.create_rectangle(x1, y1, x2 + 1, y2 + 1, fill=fill_hex, outline="")
+            c.create_rectangle(x1, y1, x2 + 1, y2 + 1, fill=fill_hex, outline="", **kw)
             return
         max_r = min((w - 2) // 2, (h - 2) // 2, 24)
         r = max(1, min(int(r), max_r))
         cs, tl, tr, bl, br = get_rrect_corners(r, bg_hex, fill_hex, outline_hex or "")
         refs.extend((tl, tr, bl, br))
         if outline_hex:
-            c.create_rectangle(x1, y1 + cs, x2 + 1, y2 - cs + 1, fill=outline_hex, outline="")
-            c.create_rectangle(x1 + cs, y1, x2 - cs + 1, y2 + 1, fill=outline_hex, outline="")
-            c.create_rectangle(x1 + 1, y1 + 1, x2, y2, fill=fill_hex, outline="")
+            c.create_rectangle(x1, y1 + cs, x2 + 1, y2 - cs + 1, fill=outline_hex, outline="", **kw)
+            c.create_rectangle(x1 + cs, y1, x2 - cs + 1, y2 + 1, fill=outline_hex, outline="", **kw)
+            c.create_rectangle(x1 + 1, y1 + 1, x2, y2, fill=fill_hex, outline="", **kw)
         else:
-            c.create_rectangle(x1, y1, x2 + 1, y2 + 1, fill=fill_hex, outline="")
-        c.create_image(x1, y1, image=tl, anchor="nw")
-        c.create_image(x2 - cs + 1, y1, image=tr, anchor="nw")
-        c.create_image(x1, y2 - cs + 1, image=bl, anchor="nw")
-        c.create_image(x2 - cs + 1, y2 - cs + 1, image=br, anchor="nw")
+            c.create_rectangle(x1, y1, x2 + 1, y2 + 1, fill=fill_hex, outline="", **kw)
+        c.create_image(x1, y1, image=tl, anchor="nw", **kw)
+        c.create_image(x2 - cs + 1, y1, image=tr, anchor="nw", **kw)
+        c.create_image(x1, y2 - cs + 1, image=bl, anchor="nw", **kw)
+        c.create_image(x2 - cs + 1, y2 - cs + 1, image=br, anchor="nw", **kw)
 
     def _draw_btn(self, x1, y1, x2, y2, text, action, active=False, font=None, muted=False, r=6, parent_bg=None,
-                  bg_override=None, fg_override=None, outline_override=None):
+                  bg_override=None, fg_override=None, outline_override=None, tags=None, register_hb=True):
         p = self.pal
         fill = bg_override if bg_override is not None else (p["accent"] if active else p["btn"])
         fg   = fg_override if fg_override is not None else (p["accent_fg"] if active else (p["muted"] if muted else p["text"]))
@@ -2390,7 +3572,8 @@ class NochiApp:
         bw, bh = max(4, ix2 - ix1 + 1), max(4, iy2 - iy1 + 1)
         ph = get_rrect_photo(bw, bh, r, parent_bg or p["bg"], fill, outline)
         self._photo_refs.append(ph)
-        self.canvas.create_image(ix1, iy1, image=ph, anchor="nw")
+        kw = {"tags": tags} if tags else {}
+        self.canvas.create_image(ix1, iy1, image=ph, anchor="nw", **kw)
         btn_font = font or self._f_ui(8)
         avail_w = max(8, ix2 - ix1 - 6)
         if isinstance(btn_font, (tuple, list)) and len(btn_font) >= 2:
@@ -2405,10 +3588,42 @@ class NochiApp:
         cx = (ix1 + ix2) / 2
         cy = (iy1 + iy2) / 2
         self.canvas.create_text(cx, cy, text=text, fill=fg,
-                                font=btn_font, anchor="center")
-        self._hb(ix1, iy1, ix2, iy2, action)
+                                font=btn_font, anchor="center", **kw)
+        if register_hb:
+            self._hb(ix1, iy1, ix2, iy2, action)
 
-    def _draw_seg_row(self, seg_x1, seg_x2, y1, y2, items, font, parent_bg, gap=4):
+    def _draw_glyph_btn(self, x1, y1, x2, y2, kind, fallback_txt, action, active=False, r=8,
+                        parent_bg=None, glyph_size=16, bg_override=None, fg_override=None,
+                        outline_override=None, tags=None, register_hb=True):
+        p = self.pal
+        fill = bg_override if bg_override is not None else (p["accent"] if active else p["btn"])
+        fg = fg_override if fg_override is not None else (p["accent_fg"] if active else p["text"])
+        outline = outline_override if outline_override is not None else ("" if active else p["border"])
+        ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
+        bw, bh = max(4, ix2 - ix1 + 1), max(4, iy2 - iy1 + 1)
+        ph = get_rrect_photo(bw, bh, r, parent_bg or p["bg"], fill, outline)
+        self._photo_refs.append(ph)
+        kw = {"tags": tags} if tags else {}
+        self.canvas.create_image(ix1, iy1, image=ph, anchor="nw", **kw)
+        cx = (ix1 + ix2) / 2.0
+        cy = (iy1 + iy2) / 2.0
+        gph = None
+        glyph_fn = get_media_glyph_photo or getattr(nochi_ui, "get_media_glyph_photo", None)
+        if callable(glyph_fn):
+            try:
+                gph = glyph_fn(kind, int(glyph_size), fg, fill)
+            except Exception:
+                gph = None
+        if gph is not None:
+            self._photo_refs.append(gph)
+            self.canvas.create_image(cx, cy, image=gph, anchor="center", **kw)
+        else:
+            self.canvas.create_text(cx, cy, text=fallback_txt, fill=fg,
+                                    font=self._f_mono(9), anchor="center", **kw)
+        if register_hb:
+            self._hb(ix1, iy1, ix2, iy2, action)
+
+    def _draw_seg_row(self, seg_x1, seg_x2, y1, y2, items, font, parent_bg, gap=4, tags=None, register_hb=True):
         """Render a flush symmetrical segmented button row spanning seg_x1..seg_x2."""
         k = len(items)
         if k <= 0:
@@ -2418,7 +3633,8 @@ class NochiApp:
         for i, (text, action, active) in enumerate(items):
             bx1 = int(round(seg_x1 + i * (btn_w + gap)))
             bx2 = int(seg_x2) if i == k - 1 else int(round(seg_x1 + i * (btn_w + gap) + btn_w))
-            self._draw_btn(bx1, y1, bx2, y2, text, action, active=active, r=5, font=font, parent_bg=parent_bg)
+            self._draw_btn(bx1, y1, bx2, y2, text, action, active=active, r=5, font=font,
+                           parent_bg=parent_bg, tags=tags, register_hb=register_hb)
 
     def _draw_quota_sb_thumb(self):
         if not self._quota_sb_geom or self._quota_max_scroll <= 0:
@@ -2502,12 +3718,13 @@ class NochiApp:
         hitboxes.append((*bounds, _copy_acc_email))
 
     def _draw_quota_card(self, target_c, photo_refs, hitboxes, qx1, qy1, qx2, qy2, qr, idx,
-                         is_best, is_new, is_full_row, panel_w):
+                         is_best, is_new, is_full_row, panel_w, tags=None):
         p = self.pal
+        kw = {"tags": tags} if tags else {}
         sub_w = qx2 - qx1
         border_col = p["accent"] if is_best else p["border"]
         self._draw_rrect(qx1, qy1, qx2, qy2, 8, p["card"], p["inner"], border_col,
-                         target_c=target_c, photo_refs=photo_refs)
+                         target_c=target_c, photo_refs=photo_refs, tags=tags)
 
         prov_low = str(qr.get("provider") or "").lower()
         is_codex = (prov_low == "codex")
@@ -2526,7 +3743,7 @@ class NochiApp:
             logo_ph = logo_fn(14, p["inner"])
             if logo_ph is not None:
                 photo_refs.append(logo_ph)
-                target_c.create_image(qx1 + 14, qy1 + 11, image=logo_ph, anchor="center")
+                target_c.create_image(qx1 + 14, qy1 + 11, image=logo_ph, anchor="center", **kw)
                 has_logo = True
 
         bx_r = qx2 - 8
@@ -2545,17 +3762,17 @@ class NochiApp:
         label_font = self._f_mono(9)
         target_c.create_text(label_x, qy1 + 11,
                              text=self._fit_quota_label(slot_lbl, label_font, bx_r - label_x),
-                             anchor="w", fill=p["text"], font=label_font)
+                             anchor="w", fill=p["text"], font=label_font, **kw)
         for badge_x, badge, color, font in badges:
-            target_c.create_text(badge_x, qy1 + 11, text=badge, anchor="e", fill=color, font=font)
+            target_c.create_text(badge_x, qy1 + 11, text=badge, anchor="e", fill=color, font=font, **kw)
 
-        if not is_pool:
+        if not is_pool and hitboxes is not None:
             self._add_quota_copy_hitbox(hitboxes, (qx1, qy1, qx2, qy2), qr, slot_lbl)
 
         if "error" in qr:
             max_err = max(18, int((sub_w - 16) // 6.5))
             target_c.create_text(qx1 + 8, qy1 + 42, text=f"ERR: {str(qr['error'])[:max_err]}",
-                                 anchor="w", fill=p["err"], font=self._f_ui(8))
+                                 anchor="w", fill=p["err"], font=self._f_ui(8), **kw)
             return
 
         if is_pool:
@@ -2609,12 +3826,13 @@ class NochiApp:
             cols = n_cells if horizontal else qr["compact_cols"]
             inset = pad_in if horizontal else 6
             col_w = (sub_w - 2 * inset) / cols
-            for qi, (member, label) in enumerate(zip(qr["members"], qr["member_labels"])):
-                row, col = divmod(qi, cols)
-                x1 = qx1 if col == 0 else qx1 + inset + col * col_w
-                x2 = qx2 if col == cols - 1 else qx1 + inset + (col + 1) * col_w
-                y1 = qy1 + 20 + row * _QUOTA_COMPACT_ROW_H
-                self._add_quota_copy_hitbox(hitboxes, (x1, y1, x2, y1 + _QUOTA_COMPACT_ROW_H), member, label)
+            if hitboxes is not None:
+                for qi, (member, label) in enumerate(zip(qr["members"], qr["member_labels"])):
+                    row, col = divmod(qi, cols)
+                    x1 = qx1 if col == 0 else qx1 + inset + col * col_w
+                    x2 = qx2 if col == cols - 1 else qx1 + inset + (col + 1) * col_w
+                    y1 = qy1 + 20 + row * _QUOTA_COMPACT_ROW_H
+                    self._add_quota_copy_hitbox(hitboxes, (x1, y1, x2, y1 + _QUOTA_COMPACT_ROW_H), member, label)
 
         if horizontal:
             qgy = qy1 + 24
@@ -2628,13 +3846,13 @@ class NochiApp:
                 pi, track_col, qcol, num_col = self._quota_ring_style(frac, p)
                 rph = get_ring_photo(pi, ring_d, 3, p["inner"], track_col, qcol)
                 photo_refs.append(rph)
-                target_c.create_image(rcx, rcy, image=rph)
+                target_c.create_image(rcx, rcy, image=rph, **kw)
                 if pi < 100:
-                    target_c.create_text(rcx, rcy, text=str(pi), fill=num_col, font=ring_font)
+                    target_c.create_text(rcx, rcy, text=str(pi), fill=num_col, font=ring_font, **kw)
                 target_c.create_text(tx, qgy + 12, text=qt, anchor="w",
-                                     fill=p["text"], font=qt_font)
+                                     fill=p["text"], font=qt_font, **kw)
                 target_c.create_text(tx, qgy + 28, text=qs, anchor="w",
-                                     fill=p["muted"], font=qs_font)
+                                     fill=p["muted"], font=qs_font, **kw)
         else:
             cols = qr["compact_cols"] if is_pool else n_cells
             col_w = (sub_w - 12) / cols
@@ -2650,13 +3868,13 @@ class NochiApp:
                 photo_refs.append(rph)
                 shown_label = self._fit_quota_label(qt, qt_font, col_w - 6) if is_pool else qt
                 target_c.create_text(cx, row_y + 26, text=shown_label, anchor="center",
-                                     fill=p["text"], font=qt_font)
-                target_c.create_image(cx, row_y + 47, image=rph)
+                                     fill=p["text"], font=qt_font, **kw)
+                target_c.create_image(cx, row_y + 47, image=rph, **kw)
                 if pi < 100:
                     target_c.create_text(cx, row_y + 47, text=str(pi), anchor="center",
-                                         fill=num_col, font=ring_font)
+                                         fill=num_col, font=ring_font, **kw)
                 target_c.create_text(cx, row_y + 67, text=qs, anchor="center",
-                                     fill=p["muted"], font=qs_font)
+                                     fill=p["muted"], font=qs_font, **kw)
 
     def _has_agent_sources_cached(self):
         now_m = time.monotonic()
@@ -2671,265 +3889,881 @@ class NochiApp:
         return val
 
     # -----------------------------------------------------------------------
-    # 6. DYNAMIC ISLAND CONTROL CENTER LAYOUT
+    # 6. DYNAMIC ISLAND CONTROL CENTER LAYOUT (3-TAB SLIDE CAROUSEL)
     # -----------------------------------------------------------------------
-    def _render(self):
-        if not self._alive:
-            return
+    def _render_header(self, W, pad, y0, hdr_h, active_tab_override=None, register_hb=True):
+        """Draw fixed Dynamic Island header bar (Option C symmetric wings)."""
         c = self.canvas
         p = self.pal
-        self._photo_refs = []
-        self._hitboxes   = []
-        self._slider_box = None
-        c.configure(bg=p["bg"])
-        c.delete("all")
+        cur_tab = active_tab_override if active_tab_override is not None else self.active_tab
+        media_wing_open = bool(self._wing_open.get("media"))
+        cfg_wing_open = bool(self._wing_open.get("cfg"))
+        media_active = media_wing_open or (cur_tab == "media")
+        cfg_active = cfg_wing_open or (cur_tab == "cfg")
 
-        W = self._canvas_w
-        H = self._canvas_h
-        pad = 10
-        y0 = self._panel_top_inset
-        y   = y0 - self._scroll_y
+        # Solid header backdrop so scrolled/sliding content stays cleanly behind header
+        c.create_rectangle(0, 0, W, y0 + hdr_h + 2, fill=p["bg"], outline="", tags="hdr")
 
-        # Outer subtle hairline frame along sides & bottom so OLED island stands out cleanly
-        c.create_rectangle(0, 0, W, max(H, self._content_h), fill=p["bg"], outline="")
-
-        # ===========================================================
-        # TOP NOCHI HEADER BAR (MacBook Dynamic Island Ears)
-        # ===========================================================
-        hdr_h = 38
-        # Centered dark camera pill matching MacBook top hardware
-        pill_w, pill_h = 84, 20
+        # Centered clock pill -> click closes any open wing and returns to HOME
+        pill_w, pill_h = 68 if self.pinned else 64, 20
         pill_x1 = W // 2 - pill_w // 2
-        pill_y1 = y0 + 8
-        self._draw_rrect(pill_x1, pill_y1, pill_x1 + pill_w, pill_y1 + pill_h, 10, p["bg"], "#000000", p["border"])
-        cam_dot = get_dot_photo(6, "#000000", "#1f2430", p["border"])
-        self._photo_refs.append(cam_dot)
-        c.create_image(W // 2 - 22, pill_y1 + pill_h // 2, image=cam_dot, anchor="center")
-        c.create_text(W // 2 + 8, pill_y1 + pill_h // 2, text=time.strftime("%H:%M"),
-                      fill=p["text"], font=self._f_mono(8), anchor="center")
+        pill_y1 = y0 + (hdr_h - pill_h) // 2
+        pill_border = p["accent"] if (cur_tab == "home" and not media_wing_open and not cfg_wing_open) else p["border"]
+        self._draw_rrect(
+            pill_x1, pill_y1, pill_x1 + pill_w, pill_y1 + pill_h,
+            10, p["bg"], "#000000", pill_border, tags="hdr",
+        )
+        if self.pinned:
+            c.create_oval(
+                pill_x1 + 8, pill_y1 + pill_h // 2 - 3,
+                pill_x1 + 14, pill_y1 + pill_h // 2 + 3,
+                fill="#4ade80", outline="", tags="hdr",
+            )
+            c.create_text(
+                pill_x1 + 18 + (pill_w - 22) // 2, pill_y1 + pill_h // 2,
+                text=time.strftime("%H:%M"), fill=p["text"], font=self._f_mono(8),
+                anchor="center", tags="hdr",
+            )
+        else:
+            c.create_text(
+                W // 2, pill_y1 + pill_h // 2, text=time.strftime("%H:%M"),
+                fill=p["text"], font=self._f_mono(8), anchor="center", tags="hdr",
+            )
 
-        # Left ear: Minimal network bandwidth indicator
-        dn_s = fmt_speed(self.sys_data.get("dn", 0))
-        up_s = fmt_speed(self.sys_data.get("up", 0))
-        c.create_text(pad + 4, y0 + hdr_h // 2, text=f"\u2193 {dn_s}  \u2191 {up_s}",
-                      fill=p["muted"], font=self._f_mono(9), anchor="w")
+        def _home_reset():
+            self._cfg_open_dd = None
+            closed_any = False
+            for _ws in ("media", "cfg"):
+                if self._wing_open.get(_ws):
+                    self._set_wing_open(_ws, False, animate=True)
+                    closed_any = True
+            if self.active_tab != "home":
+                self._switch_tab("home", animate=True)
+            elif closed_any:
+                self._render()
 
-        # Right ear buttons: CFG  PIN  ^
-        bw, bh = 32, 20
+        if register_hb:
+            self._hb(pill_x1, pill_y1, pill_x1 + pill_w, pill_y1 + pill_h, _home_reset)
+
+        # Fallback tab indicator dots only when showing an in-panel fallback tab
+        if cur_tab != "home" and not media_wing_open and not cfg_wing_open:
+            ind_tabs = _TAB_ORDER if self.show_media else ("home", "cfg")
+            ind_y = pill_y1 + pill_h + 4
+            ind_gap = 6
+            seg_ws = [12 if t == cur_tab else 4 for t in ind_tabs]
+            total_ind_w = sum(seg_ws) + ind_gap * (len(ind_tabs) - 1)
+            ix = W / 2.0 - total_ind_w / 2.0
+            for tname, sw in zip(ind_tabs, seg_ws):
+                col_i = p["accent"] if tname == cur_tab else p["track"]
+                c.create_line(ix, ind_y, ix + sw, ind_y, fill=col_i, width=3, capstyle=tk.ROUND, tags="hdr")
+                ix += sw + ind_gap
+
+        # Symmetric outer buttons: [MEDIA] flush left (pad) <-> [CFG] flush right (W - pad)
+        compact_hdr = (W <= 530)
+        sym_w = 40 if compact_hdr else 50
+        bh = 20
         by1 = y0 + (hdr_h - bh) // 2
         by2 = by1 + bh
-        bx  = W - pad - 26
-        self._draw_btn(bx, by1, bx + 26, by2, "^", self.collapse_to_nochi, r=5, font=self._f_mono(9), muted=True)
-        bx -= bw + 4
-        def _toggle_pin():
+
+        # Left ear: [MEDIA] (or [MEDIA >] when open) + network speed
+        net_x = pad + 4
+        if self.show_media:
+            if media_wing_open:
+                med_lbl = "MED>" if compact_hdr else "MEDIA >"
+            else:
+                med_lbl = "MED" if compact_hdr else "MEDIA"
+
+            def _toggle_media_wing():
+                self._toggle_wing("media", animate=True)
+
+            self._draw_btn(
+                pad, by1, pad + sym_w, by2, med_lbl, _toggle_media_wing,
+                active=media_active, r=5, font=self._f_mono(8),
+                muted=(not media_active), tags="hdr", register_hb=register_hb,
+            )
+            net_x = pad + sym_w + 8
+
+        dn_s = fmt_speed(self.sys_data.get("dn", 0))
+        up_s = fmt_speed(self.sys_data.get("up", 0))
+        avail_net_w = max(20, (pill_x1 - 8) - net_x)
+        net_font = self._f_mono(9 if W > 530 else 8)
+        net_txt = f"\u2193 {dn_s}  \u2191 {up_s}"
+        if self._measure_text(net_font, net_txt) > avail_net_w:
+            net_font = self._f_mono(-10)
+            net_txt = f"\u2193{dn_s} \u2191{up_s}"
+        if self._measure_text(net_font, net_txt) > avail_net_w:
+            net_txt = f"\u2193{dn_s}"
+        c.create_text(net_x, y0 + hdr_h // 2, text=net_txt,
+                      fill=p["muted"], font=net_font, anchor="w", tags="hdr")
+
+        # Right ear: [^] (6px left of CFG) + [CFG] flush right (symmetric with MEDIA)
+        cfg_x2 = W - pad
+        cfg_x1 = cfg_x2 - sym_w
+        cfg_lbl = ("<CFG" if compact_hdr else "< CFG") if cfg_wing_open else "CFG"
+
+        def _toggle_cfg_wing():
+            self._cfg_open_dd = None
+            self._toggle_wing("cfg", animate=True)
+
+        self._draw_btn(
+            cfg_x1, by1, cfg_x2, by2, cfg_lbl, _toggle_cfg_wing,
+            active=cfg_active, r=5, font=self._f_mono(8), muted=(not cfg_active),
+            tags="hdr", register_hb=register_hb,
+        )
+        col_x2 = cfg_x1 - 6
+        col_x1 = col_x2 - 26
+        self._draw_btn(
+            col_x1, by1, col_x2, by2, "^", self.collapse_to_nochi,
+            r=5, font=self._f_mono(9), muted=True, tags="hdr", register_hb=register_hb,
+        )
+
+    def _render_page_by_name(self, tab_name, y, W, pad, ox=0, page_tag="page_cur", sliding=False, register_hb=True):
+        if tab_name == "media":
+            return self._render_media_page(y, W, pad, ox=ox, page_tag=page_tag, register_hb=register_hb)
+        if tab_name == "cfg":
+            return self._render_cfg_page(y, W, pad, ox=ox, page_tag=page_tag, register_hb=register_hb)
+        return self._render_home_page(y, W, pad, ox=ox, page_tag=page_tag, sliding=sliding, register_hb=register_hb)
+
+    def _render_cfg_page(self, y, W, pad, ox=0, page_tag="page_cur", register_hb=True, is_wing=False):
+        """Dedicated SETTINGS view with compact toggles, dropdown lists and quick actions."""
+        c = self.canvas
+        p = self.pal
+        kw = {"tags": page_tag} if page_tag else {}
+        seg_font = self._f_ui(-10 if W < 420 else -11)
+        dd_font = self._f_ui(8)
+
+        # ===========================================================
+        # CARD 1: BEHAVIOR TOGGLES (Keep Open / Hover / Startup / Displays)
+        # ===========================================================
+        beh_h = 84
+        self._draw_rrect(ox + pad, y, ox + W - pad, y + beh_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+        c.create_text(ox + pad + 10, y + 14, text="SETTINGS", fill=p["text"], font=self._f_ui(9), anchor="w", **kw)
+
+        hdr_rx = ox + W - pad - 8
+        if is_wing:
+            self._draw_btn(
+                hdr_rx - 22, y + 4, hdr_rx, y + 22,
+                "<", lambda: self._set_wing_open("cfg", False, animate=True),
+                r=4, font=self._f_mono(8), muted=True, parent_bg=p["card"],
+                tags=page_tag, register_hb=register_hb,
+            )
+            hdr_rx -= 26
+        self._draw_btn(
+            hdr_rx - 66, y + 4, hdr_rx, y + 22,
+            "\u00d7 Quit", self._quit, r=4, font=self._f_ui(7),
+            parent_bg=p["card"], bg_override=p["inner"], fg_override=p["err"], outline_override=p["err"],
+            tags=page_tag, register_hb=register_hb,
+        )
+
+        def _tog_pin():
+            self._cfg_open_dd = None
             self.pinned = not self.pinned
             _save_config(self)
-            self._render()
-        self._draw_btn(bx, by1, bx + bw, by2, "PIN", _toggle_pin, active=self.pinned, r=5, font=self._f_mono(8), muted=not self.pinned)
-        bx -= bw + 4
-        def _toggle_cfg():
-            self._settings_open = not self._settings_open
-            self._render()
+            self._render_all_open()
+
+        def _tog_hover():
+            self._cfg_open_dd = None
+            self.hover_open = not self.hover_open
+            _save_config(self)
+            self._render_all_open()
+
+        def _tog_auto():
+            self._cfg_open_dd = None
+            self.autostart = not self.autostart
+            set_autostart(self.autostart)
+            _save_config(self)
+            self._render_all_open()
+
+        def _tog_allmon():
+            self._cfg_open_dd = None
+            self.all_monitors = not self.all_monitors
+            self.nochi_mgr.rebuild()
+            if self._is_open:
+                self.nochi_mgr.hide()
+            _save_config(self)
+            self._render_all_open()
+
+        bx1 = ox + pad + 8
+        bx2 = ox + W - pad - 8
+        self._draw_seg_row(bx1, bx2, y + 28, y + 51, [
+            ("Keep Open: ON" if self.pinned else "Keep Open: OFF", _tog_pin, self.pinned),
+            ("Hover: ON" if self.hover_open else "Hover: OFF", _tog_hover, self.hover_open),
+        ], font=seg_font, parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
+        self._draw_seg_row(bx1, bx2, y + 55, y + 78, [
+            ("Startup: ON" if self.autostart else "Startup: OFF", _tog_auto, self.autostart),
+            ("Displays: All" if self.all_monitors else "Displays: Primary", _tog_allmon, self.all_monitors),
+        ], font=seg_font, parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
+
+        y += beh_h + 6
+
+        # ===========================================================
+        # CARD 2: PREFERENCES (Dropdown Lists + Opacity Slider)
+        # ===========================================================
+        pref_h = 178
+        self._draw_rrect(ox + pad, y, ox + W - pad, y + pref_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+        c.create_text(ox + pad + 10, y + 14, text="PREFERENCES", fill=p["muted"], font=self._f_ui(8), anchor="w", **kw)
+
+        cur_meta = ANIM_STYLES.get(self.anim_style, ANIM_STYLES[_DEFAULT_ANIM_STYLE])
+        dur_lbl = f"{int(round(cur_meta['expand_dur'] * 1000))}/{int(round(cur_meta['collapse_dur'] * 1000))}ms"
+        width_labels = {500: "Compact (500px)", 560: "Standard (560px)", 760: "Wide (760px)"}
+        font_labels = {"Cascadia": "Cascadia", "Segoe": "Segoe UI", "Verdana": "Verdana", "Arial": "Arial"}
+        poll_labels = {pval: plbl for plbl, pval in _BATT_POLL_PRESETS}
+
+        def _set_w(pw):
+            self._cfg_open_dd = None
+            self.panel_w = pw
+            _save_config(self)
             self._fit_panel_size()
-        self._draw_btn(bx, by1, bx + bw, by2, "CFG", _toggle_cfg, active=self._settings_open, r=5, font=self._f_mono(8), muted=not self._settings_open)
 
-        y = y0 + hdr_h + 2 - self._scroll_y
+        def _set_font(fk):
+            self._cfg_open_dd = None
+            self.font_name = fk
+            self.fset = FONT_PRESETS[fk]
+            self._update_nochi_bar()
+            _save_config(self)
+            self._render_all_open()
 
-        # ===========================================================
-        # CFG DRAWER (Symmetrical macOS Control Center)
-        # ===========================================================
-        cfg_h = 212 + 26
-        if self._settings_open:
-            self._draw_rrect(pad, y, W - pad, y + cfg_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"])
+        def _set_anim(ak):
+            self._cfg_open_dd = None
+            self.anim_style = ak
+            _save_config(self)
+            self._render_all_open()
 
-            # Card Header: SETTINGS on left, [ x Quit App ] danger pill on right
-            c.create_text(pad + 10, y + 13, text="SETTINGS", fill=p["text"], font=self._f_ui(9), anchor="w")
-            self._draw_btn(
-                W - pad - 8 - 78, y + 4, W - pad - 8, y + 22,
-                "\u00d7 Quit App", self._quit, r=4, font=self._f_ui(7),
-                parent_bg=p["card"], bg_override=p["inner"], fg_override=p["err"], outline_override=p["err"],
+        def _set_batt_poll(pv):
+            self._cfg_open_dd = None
+            self.batt_poll_sec = pv
+            _save_config(self)
+            self._trigger_batt_poll(force=False, reason="cfg")
+            self._render_all_open()
+
+        dropdown_specs = [
+            (
+                "width", "Panel Width",
+                width_labels.get(self.panel_w, f"{self.panel_w}px"),
+                [("Compact (500px)", lambda: _set_w(500), self.panel_w == 500),
+                 ("Standard (560px)", lambda: _set_w(560), self.panel_w == 560),
+                 ("Wide (760px)", lambda: _set_w(760), self.panel_w == 760)],
+            ),
+            (
+                "font", "Font Family",
+                font_labels.get(self.font_name, self.font_name),
+                [(fn, (lambda fk2=fk: _set_font(fk2)), self.font_name == fk)
+                 for fk, fn in (("Cascadia", "Cascadia"), ("Segoe", "Segoe UI"), ("Verdana", "Verdana"), ("Arial", "Arial"))],
+            ),
+            (
+                "motion", "Motion Curve",
+                f"{cur_meta['label']} ({dur_lbl})",
+                [(ANIM_STYLES[sk]["label"], (lambda sk2=sk: _set_anim(sk2)), self.anim_style == sk)
+                 for sk in ANIM_STYLE_ORDER],
+            ),
+            (
+                "poll", "Device Poll",
+                poll_labels.get(self.batt_poll_sec, str(self.batt_poll_sec) + "s"),
+                [(plbl, (lambda pv2=pval: _set_batt_poll(pv2)), self.batt_poll_sec == pval)
+                 for plbl, pval in _BATT_POLL_PRESETS],
+            ),
+        ]
+
+        lbl_x = ox + pad + 10
+        dd_x1 = ox + pad + 108
+        dd_x2 = ox + W - pad - 8
+        row_y = y + 26
+        open_dd_overlay = None
+
+        for dd_key, dd_title, dd_cur, dd_opts in dropdown_specs:
+            ry1, ry2 = row_y, row_y + 24
+            is_open_dd = (self._cfg_open_dd == dd_key)
+            c.create_text(lbl_x, (ry1 + ry2) // 2, text=dd_title, fill=p["muted"], font=self._f_ui(8), anchor="w", **kw)
+            self._draw_rrect(
+                dd_x1, ry1, dd_x2, ry2, 5, p["card"], p["inner"],
+                p["accent"] if is_open_dd else p["border"], tags=page_tag,
             )
-
-            lbl_w = 66
-            seg_x1 = pad + 10 + lbl_w
-            seg_x2 = W - pad - 8
-            compact_cfg = (W <= 530)
-            seg_font = self._f_ui(-9 if W < 540 else -11)
-
-            def _tog_allmon():
-                self.all_monitors = not self.all_monitors
-                self.nochi_mgr.rebuild()
-                if self._is_open:
-                    self.nochi_mgr.hide()
-                _save_config(self)
-                self._render()
-
-            def _tog_hover():
-                self.hover_open = not self.hover_open
-                _save_config(self)
-                self._render()
-
-            def _tog_auto():
-                self.autostart = not self.autostart
-                set_autostart(self.autostart)
-                _save_config(self)
-                self._render()
-
-            # Row 1: SYSTEM
-            ry1, ry2 = y + 26, y + 48
-            c.create_text(pad + 10, (ry1 + ry2) // 2, text="SYSTEM", fill=p["muted"], font=self._f_ui(8), anchor="w")
-            disp_lbl = ("All Disp" if self.all_monitors else "Primary") if compact_cfg else (
-                "Displays: All" if self.all_monitors else "Displays: Primary"
+            c.create_text(
+                dd_x1 + 8, (ry1 + ry2) // 2,
+                text=self._truncate_text(dd_cur, dd_font, max(40, (dd_x2 - dd_x1) - 24)),
+                fill=p["text"], font=dd_font, anchor="w", **kw,
             )
-            self._draw_seg_row(seg_x1, seg_x2, ry1, ry2, [
-                (disp_lbl, _tog_allmon, self.all_monitors),
-                ("Hover: ON" if self.hover_open else "Hover: OFF", _tog_hover, self.hover_open),
-                ("Startup: ON" if self.autostart else "Startup: OFF", _tog_auto, self.autostart),
-            ], font=seg_font, parent_bg=p["card"])
-
-            # Row 2: WIDTH
-            ry1, ry2 = y + 52, y + 74
-            c.create_text(pad + 10, (ry1 + ry2) // 2, text="WIDTH", fill=p["muted"], font=self._f_ui(8), anchor="w")
-            width_presets = (
-                (("Compact 500", 500), ("Std 560", 560), ("Wide 760", 760))
-                if compact_cfg
-                else (("Compact (500)", 500), ("Standard (560)", 560), ("Wide (760)", 760))
+            c.create_text(
+                dd_x2 - 8, (ry1 + ry2) // 2,
+                text="^" if is_open_dd else "v",
+                fill=p["accent"] if is_open_dd else p["muted"], font=self._f_mono(8), anchor="e", **kw,
             )
-            width_items = []
-            for lbl, pw in width_presets:
-                def _set_w(w=pw):
-                    self.panel_w = w
-                    _save_config(self)
-                    self._fit_panel_size()
-                width_items.append((lbl, _set_w, self.panel_w == pw))
-            self._draw_seg_row(seg_x1, seg_x2, ry1, ry2, width_items, font=seg_font, parent_bg=p["card"])
+            if register_hb:
+                def _toggle_dd(k=dd_key):
+                    self._cfg_open_dd = None if self._cfg_open_dd == k else k
+                    self._render_all_open()
+                self._hb(dd_x1, ry1, dd_x2, ry2, _toggle_dd)
+            if is_open_dd:
+                open_dd_overlay = (dd_x1, ry2 + 2, dd_x2, dd_opts)
+            row_y += 28
 
-            # Row 3: THEME
-            ry1, ry2 = y + 78, y + 100
-            c.create_text(pad + 10, (ry1 + ry2) // 2, text="THEME", fill=p["muted"], font=self._f_ui(8), anchor="w")
-            theme_items = []
-            for tk_key in ("OLED", "Mono", "Ice", "Mint"):
-                def _set_theme(t=tk_key):
-                    self.theme_name = t
-                    self.pal = THEMES[t]
-                    self._panel.configure(bg=self.pal["bg"])
-                    if self._panel_hwnd and self._is_open and not self._animating:
-                        if is_win11():
-                            u32.SetWindowRgn(self._panel_hwnd, 0, True)
-                            apply_win11_dwm(
-                                self._panel_hwnd,
-                                border_hex=self.pal["border"],
-                                rounded=True,
-                                corner_pref=2,
-                            )
-                        else:
-                            apply_top_flush_region(
-                                self._panel_hwnd, self._canvas_w, self._canvas_h, bottom_radius=12,
-                                set_dwm=False, redraw=True,
-                            )
-                    self.nochi_mgr.update_data(self.sys_data, self.agents_data, self.devices_data, self._pulse_phase)
-                    _save_config(self)
-                    self._render()
-                theme_items.append((tk_key, _set_theme, self.theme_name == tk_key))
-            self._draw_seg_row(seg_x1, seg_x2, ry1, ry2, theme_items, font=seg_font, parent_bg=p["card"])
-
-            # Row 4: FONT
-            ry1, ry2 = y + 104, y + 126
-            c.create_text(pad + 10, (ry1 + ry2) // 2, text="FONT", fill=p["muted"], font=self._f_ui(8), anchor="w")
-            font_items = []
-            for fn, fk in (("Cascadia", "Cascadia"), ("Segoe UI", "Segoe"), ("Verdana", "Verdana"), ("Arial", "Arial")):
-                def _set_font(fk2=fk):
-                    self.font_name = fk2
-                    self.fset = FONT_PRESETS[fk2]
-                    self.nochi_mgr.update_data(self.sys_data, self.agents_data, self.devices_data, self._pulse_phase)
-                    _save_config(self)
-                    self._render()
-                font_items.append((fn, _set_font, self.font_name == fk))
-            self._draw_seg_row(seg_x1, seg_x2, ry1, ry2, font_items, font=seg_font, parent_bg=p["card"])
-
-            # Row 5: MOTION (with 280/210ms sublabel tucked cleanly under MOTION)
-            ry1, ry2 = y + 130, y + 154
-            cur_meta = ANIM_STYLES.get(self.anim_style, ANIM_STYLES[_DEFAULT_ANIM_STYLE])
-            dur_lbl = f"{int(round(cur_meta['expand_dur'] * 1000))}/{int(round(cur_meta['collapse_dur'] * 1000))}ms"
-            c.create_text(pad + 10, ry1 + 6, text="MOTION", fill=p["muted"], font=self._f_ui(8), anchor="w")
-            c.create_text(pad + 10, ry1 + 18, text=dur_lbl, fill=p["muted"], font=self._f_mono(-9), anchor="w")
-            motion_items = []
-            for skey in ANIM_STYLE_ORDER:
-                smeta = ANIM_STYLES[skey]
-                def _set_anim(ak=skey):
-                    self.anim_style = ak
-                    _save_config(self)
-                    self._render()
-                motion_items.append((smeta["label"], _set_anim, self.anim_style == skey))
-            self._draw_seg_row(seg_x1, seg_x2, ry1 + 1, ry2 - 1, motion_items, font=seg_font, parent_bg=p["card"])
-
-            # Row 6: DEV POLL
-            ry1, ry2 = y + 158, y + 180
-            c.create_text(pad + 10, (ry1 + ry2) // 2, text="DEV POLL", fill=p["muted"], font=self._f_ui(8), anchor="w")
-            poll_items = []
-            for plbl, pval in _BATT_POLL_PRESETS:
-                def _set_batt_poll(pv=pval):
-                    self.batt_poll_sec = pv
-                    _save_config(self)
-                    self._trigger_batt_poll(force=False, reason="cfg")
-                    self._render()
-                poll_items.append((plbl, _set_batt_poll, self.batt_poll_sec == pval))
-            self._draw_seg_row(seg_x1, seg_x2, ry1, ry2, poll_items, font=seg_font, parent_bg=p["card"])
-
-            # Row 7: MODULES (Quota / Agents / Pass toggles)
-            ry1, ry2 = y + 184, y + 206
-            c.create_text(pad + 10, (ry1 + ry2) // 2, text="MODULES", fill=p["muted"], font=self._f_ui(8), anchor="w")
-            _mod_lbl = {"auto": "Auto", "on": "ON", "off": "OFF"}
-            _next_mode = {"auto": "on", "on": "off", "off": "auto"}
-
-            def _cyc_quota():
-                self.show_quota = _next_mode.get(self.show_quota, "auto")
-                _save_config(self)
-                self._render()
-                self._fit_panel_size()
-
-            def _cyc_agents():
-                self.show_agents = _next_mode.get(self.show_agents, "auto")
-                _save_config(self)
-                self._render()
-                self._fit_panel_size()
-
-            def _tog_pass():
-                self.show_pass = not self.show_pass
-                _save_config(self)
-                self._render()
-                self._fit_panel_size()
-
-            self._draw_seg_row(seg_x1, seg_x2, ry1, ry2, [
-                (f"Quota: {_mod_lbl.get(self.show_quota, 'Auto')}", _cyc_quota, self.show_quota != "off"),
-                (f"Agents: {_mod_lbl.get(self.show_agents, 'Auto')}", _cyc_agents, self.show_agents != "off"),
-                ("Pass: ON" if self.show_pass else "Pass: OFF", _tog_pass, bool(self.show_pass)),
-            ], font=seg_font, parent_bg=p["card"])
-
-            # Row 8: OPACITY
-            sldr_y = y + 222
-            c.create_text(pad + 10, sldr_y, text="OPACITY", fill=p["muted"], font=self._f_ui(8), anchor="w")
-            sx1, sx2 = seg_x1 + 6, W - pad - 50
-            c.create_line(sx1 + 3, sldr_y, sx2 - 3, sldr_y, fill=p["track"], width=6, capstyle=tk.ROUND)
-            frac = max(0.0, min(1.0, (self.opacity - 0.60) / 0.40))
-            kx = sx1 + frac * (sx2 - sx1)
-            if kx > sx1 + 4:
-                c.create_line(sx1 + 3, sldr_y, kx, sldr_y, fill=p["accent"], width=6, capstyle=tk.ROUND)
-            dot = get_dot_photo(14, p["card"], p["text"], p["border"])
-            self._photo_refs.append(dot)
-            c.create_image(kx, sldr_y, image=dot)
+        # Opacity slider row inside Preferences card
+        sldr_y = y + 156
+        c.create_text(lbl_x, sldr_y, text="Opacity", fill=p["muted"], font=self._f_ui(8), anchor="w", **kw)
+        sx1, sx2 = dd_x1 + 4, ox + W - pad - 44
+        c.create_line(sx1 + 3, sldr_y, sx2 - 3, sldr_y, fill=p["track"], width=6, capstyle=tk.ROUND, **kw)
+        frac = max(0.0, min(1.0, (self.opacity - 0.60) / 0.40))
+        kx = sx1 + frac * (sx2 - sx1)
+        if kx > sx1 + 4:
+            c.create_line(sx1 + 3, sldr_y, kx, sldr_y, fill=p["accent"], width=6, capstyle=tk.ROUND, **kw)
+        dot = get_dot_photo(14, p["card"], p["text"], p["border"])
+        self._photo_refs.append(dot)
+        c.create_image(kx, sldr_y, image=dot, **kw)
+        if register_hb:
             self._slider_box = (sx1, sldr_y - 10, sx2, sldr_y + 10)
-            c.create_text(W - pad - 10, sldr_y, text=f"{int(round(self.opacity * 100))}%",
-                          anchor="e", fill=p["text"], font=self._f_mono(8))
+        c.create_text(ox + W - pad - 8, sldr_y, text=f"{int(round(self.opacity * 100))}%",
+                      anchor="e", fill=p["text"], font=self._f_mono(8), **kw)
 
-            y += cfg_h + 6
+        y += pref_h + 6
+
+        # ===========================================================
+        # CARD 3: MODULES (2x2 clean grid)
+        # ===========================================================
+        mod_h = 84
+        self._draw_rrect(ox + pad, y, ox + W - pad, y + mod_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+        c.create_text(ox + pad + 10, y + 14, text="MODULES", fill=p["muted"], font=self._f_ui(8), anchor="w", **kw)
+
+        _mod_lbl = {"auto": "Auto", "on": "ON", "off": "OFF"}
+        _next_mode = {"auto": "on", "on": "off", "off": "auto"}
+
+        def _cyc_quota():
+            self._cfg_open_dd = None
+            self.show_quota = _next_mode.get(self.show_quota, "auto")
+            _save_config(self)
+            self._render_all_open()
+            self._fit_panel_size()
+
+        def _cyc_agents():
+            self._cfg_open_dd = None
+            self.show_agents = _next_mode.get(self.show_agents, "auto")
+            _save_config(self)
+            self._render_all_open()
+            self._fit_panel_size()
+
+        def _tog_pass():
+            self._cfg_open_dd = None
+            self.show_pass = not self.show_pass
+            _save_config(self)
+            self._render_all_open()
+            self._fit_panel_size()
+
+        def _tog_media():
+            self._cfg_open_dd = None
+            self.show_media = not self.show_media
+            _save_config(self)
+            self._update_nochi_bar()
+            if self.show_media:
+                self._trigger_media_poll_soon(50)
+            else:
+                if self._wing_open.get("media"):
+                    self._set_wing_open("media", False, animate=True)
+                elif self.active_tab == "media":
+                    self.active_tab = "home"
+            self._render_all_open()
+
+        self._draw_seg_row(bx1, bx2, y + 28, y + 51, [
+            (f"Quota: {_mod_lbl.get(self.show_quota, 'Auto')}", _cyc_quota, self.show_quota != "off"),
+            (f"Agents: {_mod_lbl.get(self.show_agents, 'Auto')}", _cyc_agents, self.show_agents != "off"),
+        ], font=seg_font, parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
+        self._draw_seg_row(bx1, bx2, y + 55, y + 78, [
+            ("Pass: ON" if self.show_pass else "Pass: OFF", _tog_pass, bool(self.show_pass)),
+            ("Media: ON" if self.show_media else "Media: OFF", _tog_media, bool(self.show_media)),
+        ], font=seg_font, parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
+
+        y += mod_h + 6
+
+        # ===========================================================
+        # CARD 4: QUICK ACTIONS & SHORTCUTS
+        # ===========================================================
+        act_h = 84
+        self._draw_rrect(ox + pad, y, ox + W - pad, y + act_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+        c.create_text(ox + pad + 10, y + 14, text="QUICK ACTIONS", fill=p["muted"], font=self._f_ui(8), anchor="w", **kw)
+
+        def _act_rescan():
+            self._cfg_open_dd = None
+            self._trigger_batt_poll(force=True, reason="cfg_quick")
+            self._render_all_open()
+
+        def _act_quota():
+            self._cfg_open_dd = None
+            self._refresh_quota_async()
+            self._render_all_open()
+
+        def _act_log():
+            self._cfg_open_dd = None
+            try:
+                if os.path.isfile(LOG_FILE):
+                    os.startfile(LOG_FILE)
+            except Exception:
+                pass
+
+        self._draw_seg_row(bx1, bx2, y + 28, y + 51, [
+            ("Rescan Devices", _act_rescan, False),
+            ("Refresh Quota", _act_quota, False),
+            ("Open Log", _act_log, False),
+        ], font=seg_font, parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
+
+        c.create_text(
+            ox + W / 2.0, y + 68,
+            text="Alt+Shift+N  |  Alt+`  |  Esc: Close Wings",
+            fill=p["muted"], font=self._f_mono(8 if W > 380 else -10),
+            anchor="center", **kw,
+        )
+        y += act_h + 10
+
+        # Render active dropdown menu overlay on top of everything
+        if open_dd_overlay is not None:
+            dx1, dy1, dx2, opts = open_dd_overlay
+            opt_h = 24
+            menu_h = len(opts) * opt_h + 6
+            self._draw_rrect(dx1, dy1, dx2, dy1 + menu_h, 6, p["card"], p["bg"], p["accent"], tags=page_tag)
+            dd_hbs = []
+            oy = dy1 + 3
+            for olbl, oact, osel in opts:
+                if osel:
+                    c.create_rectangle(dx1 + 3, oy, dx2 - 3, oy + opt_h, fill=p["accent"], outline="", **kw)
+                    fg_o = p["bg"]
+                else:
+                    fg_o = p["text"]
+                c.create_text(
+                    dx1 + 10, oy + opt_h // 2,
+                    text=self._truncate_text(olbl, dd_font, max(40, (dx2 - dx1) - 18)),
+                    fill=fg_o, font=dd_font, anchor="w", **kw,
+                )
+                if register_hb:
+                    dd_hbs.append((dx1, oy, dx2, oy + opt_h, oact))
+                oy += opt_h
+            if register_hb and dd_hbs:
+                self._hitboxes[0:0] = dd_hbs
+
+        return y
+
+    def _render_media_page(self, y, W, pad, ox=0, page_tag="page_cur", register_hb=True, is_wing=False):
+        """Dedicated MEDIA view (Left Companion Wing or narrow-screen fallback tab)."""
+        c = self.canvas
+        p = self.pal
+        kw = {"tags": page_tag} if page_tag else {}
+        md = self._media_data or _DEFAULT_MEDIA_DATA
+
+        has_media = bool(md.get("has_media"))
+        status = str(md.get("status") or "idle").lower()
+        app_name = str(md.get("app_name") or "").strip()
+        session_count = int(md.get("session_count") or 0)
+        session_index = int(md.get("session_index") or 0)
+
+        # ===========================================================
+        # CARD 1: NOW PLAYING
+        # ===========================================================
+        np_h = 166
+        self._draw_rrect(ox + pad, y, ox + W - pad, y + np_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+        card1_title = "NOW PLAYING" if is_wing else "MULTIMEDIA"
+        c.create_text(ox + pad + 10, y + 13, text=card1_title, fill=p["text"], font=self._f_ui(9), anchor="w", **kw)
+
+        if status == "playing":
+            st_lbl, st_col = "PLAYING", "#4ade80"
+        elif status == "paused":
+            st_lbl, st_col = "PAUSED", p["warn"]
+        else:
+            st_lbl, st_col = "IDLE", p["muted"]
+
+        st_font = self._f_mono(8)
+        hdr_rx = ox + W - pad - 8
+        if is_wing:
+            self._draw_btn(
+                hdr_rx - 22, y + 4, hdr_rx, y + 22, ">",
+                lambda: self._set_wing_open("media", False, animate=True),
+                r=4, font=self._f_mono(8), muted=True, parent_bg=p["card"],
+                tags=page_tag, register_hb=register_hb,
+            )
+            hdr_rx -= 28
+
+        if session_count > 1:
+            short_app = self._truncate_text(app_name or "Source", self._f_mono(7), 70)
+            sw_lbl = f"< {short_app} ({session_index + 1}/{session_count}) >"
+            sw_w = max(84, min(150, self._measure_text(self._f_mono(7), sw_lbl) + 14))
+            sw_x2 = hdr_rx
+            sw_x1 = sw_x2 - sw_w
+            self._draw_btn(
+                sw_x1, y + 4, sw_x2, y + 22, sw_lbl,
+                lambda: self._media_action("cycle_session", 1),
+                r=4, font=self._f_mono(7), parent_bg=p["card"],
+                tags=page_tag, register_hb=register_hb,
+            )
+            c.create_text(sw_x1 - 6, y + 13, text=st_lbl, fill=st_col, font=st_font, anchor="e", **kw)
+        else:
+            c.create_text(hdr_rx, y + 13, text=st_lbl, fill=st_col, font=st_font, anchor="e", **kw)
+            if app_name:
+                st_w = self._measure_text(st_font, st_lbl)
+                app_max_w = max(40, (hdr_rx - (ox + pad + 105)) - st_w)
+                app_disp = self._truncate_text(app_name, st_font, app_max_w)
+                if app_disp:
+                    c.create_text(hdr_rx - st_w - 8, y + 13, text=app_disp, fill=p["muted"], font=st_font, anchor="e", **kw)
+
+        # Album art (56x56 in narrow wing, 64x64 otherwise) on left
+        art_sz = 56 if (is_wing and W <= 360) else 64
+        art_x = ox + pad + 10
+        art_y = y + 28
+        art_ph = None
+        art_fn = get_album_art_photo or getattr(nochi_ui, "get_album_art_photo", None)
+        if callable(art_fn):
+            try:
+                art_ph = art_fn(
+                    md.get("thumbnail_bytes"),
+                    md.get("thumbnail_key") or "",
+                    art_sz, 8, p["card"], p["inner"], p["border"],
+                )
+            except Exception:
+                art_ph = None
+        if art_ph is not None:
+            self._photo_refs.append(art_ph)
+            c.create_image(art_x, art_y, image=art_ph, anchor="nw", **kw)
+        else:
+            self._draw_rrect(art_x, art_y, art_x + art_sz, art_y + art_sz, 8, p["card"], p["inner"], p["border"], tags=page_tag)
+            g_fn = get_media_glyph_photo or getattr(nochi_ui, "get_media_glyph_photo", None)
+            g_ph = None
+            if callable(g_fn):
+                try:
+                    g_ph = g_fn("media", 26, p["muted"], p["inner"])
+                except Exception:
+                    g_ph = None
+            if g_ph is not None:
+                self._photo_refs.append(g_ph)
+                c.create_image(art_x + art_sz / 2.0, art_y + art_sz / 2.0, image=g_ph, anchor="center", **kw)
+            else:
+                c.create_text(art_x + art_sz / 2.0, art_y + art_sz / 2.0, text="MEDIA",
+                              fill=p["muted"], font=self._f_mono(8), anchor="center", **kw)
+
+        # Track metadata on right of album art
+        meta_x = art_x + art_sz + 12
+        meta_w = max(80, (ox + W - pad - 10) - meta_x)
+        if has_media:
+            title_raw = str(md.get("title") or "Untitled").strip()
+            artist_raw = str(md.get("artist") or "").strip()
+            album_raw = str(md.get("album") or "").strip()
+            if artist_raw and album_raw and album_raw != title_raw:
+                sub_raw = f"{artist_raw} - {album_raw}"
+            else:
+                sub_raw = artist_raw or album_raw or app_name or "Active session"
+            title_font = self._f_ui(11, "bold")
+            sub_font = self._f_ui(9, "normal")
+            c.create_text(
+                meta_x, art_y + 16,
+                text=self._truncate_text(title_raw, title_font, meta_w),
+                fill=p["text"], font=title_font, anchor="w", **kw,
+            )
+            c.create_text(
+                meta_x, art_y + 38,
+                text=self._truncate_text(sub_raw, sub_font, meta_w),
+                fill=p["muted"], font=sub_font, anchor="w", **kw,
+            )
+            if app_name and (artist_raw or album_raw):
+                c.create_text(
+                    meta_x, art_y + 55,
+                    text=self._truncate_text(app_name, self._f_mono(7), meta_w),
+                    fill=p["muted"], font=self._f_mono(7), anchor="w", **kw,
+                )
+        else:
+            c.create_text(
+                meta_x, art_y + 20,
+                text=self._truncate_text("No active media session", self._f_ui(10, "bold"), meta_w),
+                fill=p["text"], font=self._f_ui(10, "bold"), anchor="w", **kw,
+            )
+            c.create_text(
+                meta_x, art_y + 42,
+                text=self._truncate_text("Open Spotify, YouTube, or any player", self._f_ui(8, "normal"), meta_w),
+                fill=p["muted"], font=self._f_ui(8, "normal"), anchor="w", **kw,
+            )
+
+        # Timeline / seek bar
+        tl_y = y + 106
+        pos_sec = float(md.get("position_sec") or 0.0)
+        dur_sec = float(md.get("duration_sec") or 0.0)
+        is_live = bool(md.get("is_live")) or (has_media and dur_sec <= 0.0)
+        has_dur = (has_media and not is_live and dur_sec > 0.0)
+        can_seek = bool(has_dur and md.get("can_seek"))
+        if self._drag_target == "seek" and self._seek_drag_frac is not None and has_dur:
+            tl_frac = max(0.0, min(1.0, float(self._seek_drag_frac)))
+            disp_pos = dur_sec * tl_frac
+        elif has_dur:
+            tl_frac = max(0.0, min(1.0, pos_sec / dur_sec))
+            disp_pos = pos_sec
+        else:
+            tl_frac = 0.0
+            disp_pos = 0.0
+
+        if has_dur:
+            left_t_str = self._fmt_mmss(disp_pos)
+            right_t_str = self._fmt_mmss(dur_sec)
+            right_t_col = p["muted"]
+        elif has_media:
+            left_t_str = self._fmt_mmss(pos_sec) if pos_sec > 0.0 else "00:00"
+            right_t_str = "LIVE"
+            right_t_col = "#4ade80" if status == "playing" else p["muted"]
+        else:
+            left_t_str = "--:--"
+            right_t_str = "--:--"
+            right_t_col = p["muted"]
+        tl_font = self._f_mono(8)
+        c.create_text(ox + pad + 10, tl_y, text=left_t_str, fill=p["muted"], font=tl_font, anchor="w", **kw)
+        c.create_text(ox + W - pad - 10, tl_y, text=right_t_str, fill=right_t_col, font=tl_font, anchor="e", **kw)
+
+        left_tw = self._measure_text(tl_font, left_t_str)
+        right_tw = self._measure_text(tl_font, right_t_str)
+        tl_x1 = ox + pad + 10 + max(42, left_tw + 10)
+        tl_x2 = ox + W - pad - 10 - max(42, right_tw + 10)
+        if tl_x2 > tl_x1 + 20:
+            c.create_line(tl_x1 + 2, tl_y, tl_x2 - 2, tl_y, fill=p["track"], width=5, capstyle=tk.ROUND, **kw)
+            if has_dur:
+                tl_kx = tl_x1 + tl_frac * (tl_x2 - tl_x1)
+                if tl_kx > tl_x1 + 3:
+                    c.create_line(tl_x1 + 2, tl_y, tl_kx, tl_y, fill=p["accent"], width=5, capstyle=tk.ROUND, **kw)
+                if can_seek:
+                    sk_dot = get_dot_photo(11, p["card"], p["text"], p["border"])
+                    self._photo_refs.append(sk_dot)
+                    c.create_image(tl_kx, tl_y, image=sk_dot, **kw)
+                    if register_hb:
+                        self._seek_slider_box = (tl_x1, tl_y - 9, tl_x2, tl_y + 9)
+                elif register_hb:
+                    self._seek_slider_box = None
+            elif has_media:
+                bar_col = "#4ade80" if status == "playing" else p["warn"]
+                c.create_line(tl_x1 + 2, tl_y, tl_x2 - 2, tl_y, fill=bar_col, width=4, capstyle=tk.ROUND, **kw)
+                if register_hb:
+                    self._seek_slider_box = None
+            elif register_hb:
+                self._seek_slider_box = None
+        elif register_hb:
+            self._seek_slider_box = None
+
+        # Centered transport buttons: [PREV]  [PLAY/PAUSE]  [NEXT]
+        cx = ox + W // 2
+        ctrl_y1, ctrl_y2 = y + 124, y + 156
+        play_w, side_w, cgap = 58, 44, 12
+        px1 = cx - play_w // 2
+        px2 = px1 + play_w
+        prx2 = px1 - cgap
+        prx1 = prx2 - side_w
+        nx1 = px2 + cgap
+        nx2 = nx1 + side_w
+
+        self._draw_glyph_btn(
+            prx1, ctrl_y1, prx2, ctrl_y2, "prev", "|<",
+            lambda: self._media_action("prev_track"),
+            active=False, r=8, parent_bg=p["card"], glyph_size=15,
+            tags=page_tag, register_hb=register_hb,
+        )
+        is_playing = (status == "playing")
+        self._draw_glyph_btn(
+            px1, ctrl_y1, px2, ctrl_y2, "pause" if is_playing else "play", "||" if is_playing else ">",
+            lambda: self._media_action("play_pause"),
+            active=True, r=9, parent_bg=p["card"], glyph_size=16,
+            tags=page_tag, register_hb=register_hb,
+        )
+        self._draw_glyph_btn(
+            nx1, ctrl_y1, nx2, ctrl_y2, "next", ">|",
+            lambda: self._media_action("next_track"),
+            active=False, r=8, parent_bg=p["card"], glyph_size=15,
+            tags=page_tag, register_hb=register_hb,
+        )
+
+        if register_hb:
+            self._vol_slider_box = None
+            self._app_vol_sliders = []
+
+        y += np_h + 6
+
+        # ===========================================================
+        # CARD 2: ACTIVE SOURCES (Switchable SMTC Media Sessions)
+        # ===========================================================
+        s_items = md.get("session_items") or []
+        if not s_items and md.get("sessions"):
+            s_items = [
+                {
+                    "index": i,
+                    "app_name": str(sn),
+                    "status": status if i == session_index else "idle",
+                    "title": (md.get("title") or "") if i == session_index else "",
+                    "active": (i == session_index),
+                }
+                for i, sn in enumerate(md.get("sessions") or [])
+            ]
+        shown_sessions = s_items[:3]
+        src_row_h = 24
+        src_h = 26 + max(1, len(shown_sessions)) * src_row_h + 6
+        self._draw_rrect(ox + pad, y, ox + W - pad, y + src_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+        c.create_text(
+            ox + pad + 10, y + 13,
+            text=f"ACTIVE SOURCES ({len(s_items)})",
+            fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
+        )
+        sy = y + 25
+        if shown_sessions:
+            for item in shown_sessions:
+                s_idx = int(item.get("index", 0))
+                s_act = bool(item.get("active"))
+                s_app = str(item.get("app_name") or "Media")
+                s_tit = str(item.get("title") or "").strip()
+                s_st = str(item.get("status") or "idle").lower()
+                self._draw_rrect(
+                    ox + pad + 8, sy, ox + W - pad - 8, sy + 20, 5,
+                    p["card"], p["inner"], p["accent"] if s_act else p["border"], tags=page_tag,
+                )
+                dot_c = "#4ade80" if s_st == "playing" else (p["warn"] if s_st == "paused" else p["muted"])
+                c.create_oval(ox + pad + 15, sy + 7, ox + pad + 21, sy + 13, fill=dot_c, outline="", **kw)
+                row_lbl = f"{s_app}: {s_tit}" if s_tit else s_app
+                c.create_text(
+                    ox + pad + 27, sy + 10,
+                    text=self._truncate_text(row_lbl, self._f_ui(8), max(60, (W - 2 * pad) - 82)),
+                    fill=p["text"] if s_act else p["muted"], font=self._f_ui(8), anchor="w", **kw,
+                )
+                c.create_text(
+                    ox + W - pad - 14, sy + 10,
+                    text="ACTIVE" if s_act else s_st.upper(),
+                    fill=p["accent"] if s_act else p["muted"], font=self._f_mono(7), anchor="e", **kw,
+                )
+                if register_hb and not s_act:
+                    self._hb(
+                        ox + pad + 8, sy, ox + W - pad - 8, sy + 20,
+                        lambda i2=s_idx: self._media_action("select_session", i2),
+                    )
+                sy += src_row_h
+        else:
+            c.create_text(
+                ox + pad + 10, sy + 9,
+                text="No open media sources detected",
+                fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
+            )
+
+        y += src_h + 6
+
+        # ===========================================================
+        # CARD 3: UP NEXT / QUEUE (Browser Bridge) or RECENTLY PLAYED
+        # ===========================================================
+        q_row_h = 26
+        avail_q_h = max(120, int(self._canvas_h) - y - 42)
+        max_q_items = max(6, min(14, avail_q_h // q_row_h))
+        q_items = (md.get("queue") or [])[:max_q_items]
+        if q_items:
+            q_src = str(md.get("bridge_source") or "QUEUE").upper()
+            q_row_h = 26
+            q_h = 26 + len(q_items) * q_row_h + 6
+            self._draw_rrect(ox + pad, y, ox + W - pad, y + q_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+            c.create_text(
+                ox + pad + 10, y + 13,
+                text=f"UP NEXT - {q_src}",
+                fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
+            )
+            c.create_text(
+                ox + W - pad - 10, y + 13,
+                text=f"{len(q_items)} TRACKS",
+                fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
+            )
+            qy = y + 26
+            for q_pos, q_it in enumerate(q_items):
+                q_idx = int(q_it.get("index", q_pos))
+                q_cur = bool(q_it.get("active"))
+                q_tit = str(q_it.get("title") or "Untitled")
+                q_art = str(q_it.get("artist") or "")
+                q_dur = float(q_it.get("duration_sec") or 0.0)
+                if q_cur:
+                    self._draw_rrect(
+                        ox + pad + 8, qy, ox + W - pad - 8, qy + 22, 5,
+                        p["card"], p["inner"], p["accent"], tags=page_tag,
+                    )
+                c.create_text(
+                    ox + pad + 14, qy + 11, text=f"#{q_pos + 1}",
+                    fill=p["accent"] if q_cur else p["muted"], font=self._f_mono(7), anchor="w", **kw,
+                )
+                q_line = f"{q_tit} - {q_art}" if q_art else q_tit
+                c.create_text(
+                    ox + pad + 34, qy + 11,
+                    text=self._truncate_text(q_line, self._f_ui(8), max(60, (W - 2 * pad) - 86)),
+                    fill=p["text"] if q_cur else p["muted"], font=self._f_ui(8), anchor="w", **kw,
+                )
+                q_dstr = self._fmt_mmss(q_dur) if q_dur > 0.0 else "--:--"
+                c.create_text(
+                    ox + W - pad - 14, qy + 11, text=q_dstr,
+                    fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
+                )
+                if register_hb:
+                    self._hb(
+                        ox + pad + 8, qy, ox + W - pad - 8, qy + 22,
+                        lambda idx2=q_idx: self._media_action("play_queue_index", idx2),
+                    )
+                qy += q_row_h
+            y += q_h + 10
+        else:
+            br_h = 52
+            self._draw_rrect(ox + pad, y, ox + W - pad, y + br_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+            br_lbl = "UP NEXT (BRIDGE READY)" if md.get("bridge_connected") else "UP NEXT (BRIDGE OFF)"
+            c.create_text(ox + pad + 10, y + 13, text=br_lbl, fill=p["muted"], font=self._f_ui(8), anchor="w", **kw)
+            self._draw_btn(
+                ox + W - pad - 92, y + 4, ox + W - pad - 8, y + 22,
+                "Setup Bridge", self._open_bridge_install_guide,
+                r=4, font=self._f_ui(7), parent_bg=p["card"], muted=True,
+                tags=page_tag, register_hb=register_hb,
+            )
+            c.create_text(
+                ox + pad + 10, y + 36,
+                text="Load browser_bridge for SoundCloud/YT queue + timeline",
+                fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
+            )
+            y += br_h + 6
+
+            recent = (md.get("recent_tracks") or [])[:4]
+            rec_row_h = 24
+            rec_h = 26 + max(1, len(recent)) * rec_row_h + 6
+            self._draw_rrect(ox + pad, y, ox + W - pad, y + rec_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+            c.create_text(
+                ox + pad + 10, y + 13,
+                text=f"RECENTLY PLAYED ({len(recent)})",
+                fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
+            )
+            c.create_text(
+                ox + W - pad - 10, y + 13,
+                text="SESSION LOG",
+                fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
+            )
+            ry = y + 25
+            if recent:
+                for r_idx, tr in enumerate(recent):
+                    r_tit = str(tr.get("title") or "Untitled")
+                    r_art = str(tr.get("artist") or tr.get("app_name") or "")
+                    r_tm = str(tr.get("time") or "")
+                    line_txt = f"{r_tit} - {r_art}" if r_art else r_tit
+                    c.create_text(
+                        ox + pad + 12, ry + 10,
+                        text=self._truncate_text(line_txt, self._f_ui(8), max(60, (W - 2 * pad) - 62)),
+                        fill=p["text"] if r_idx == 0 else p["muted"], font=self._f_ui(8), anchor="w", **kw,
+                    )
+                    if r_tm:
+                        c.create_text(
+                            ox + W - pad - 10, ry + 10,
+                            text=r_tm, fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
+                        )
+                    ry += rec_row_h
+            else:
+                c.create_text(
+                    ox + pad + 10, ry + 9,
+                    text="Tracks played in this session appear here",
+                    fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
+                )
+            y += rec_h + 10
+        return y
+
+    def _render_home_page(self, y, W, pad, ox=0, page_tag="page_cur", sliding=False, register_hb=True):
+        """Main HOME tab: SYSTEM, DEVICES, QUOTA, PASS, AGENTS."""
+        c = self.canvas
+        p = self.pal
+        kw = {"tags": page_tag} if page_tag else {}
+        hdr_h = 38
 
         # ===========================================================
         # SECTION 1: SYSTEM (Card with 3 horizontal supersampled rings)
         # ===========================================================
         sys_h = 74
-        self._draw_rrect(pad, y, W - pad, y + sys_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"])
-        c.create_text(pad + 10, y + 11, text="SYSTEM", fill=p["muted"], font=self._f_ui(9), anchor="w")
+        self._draw_rrect(ox + pad, y, ox + W - pad, y + sys_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+        c.create_text(ox + pad + 10, y + 11, text="SYSTEM", fill=p["muted"], font=self._f_ui(9), anchor="w", **kw)
 
         ring_sz = 44
         ring_st = 4
@@ -2942,18 +4776,18 @@ class NochiApp:
         ]
         content_w = 120
         for idx, (pct, top_t, sub_t) in enumerate(sys_items):
-            rx = pad + idx * col_w_sys + (col_w_sys - content_w) / 2.0
+            rx = ox + pad + idx * col_w_sys + (col_w_sys - content_w) / 2.0
             pct_i = max(0, min(100, int(round(pct))))
             col = p["err"] if pct >= 90 else (p["warn"] if pct >= 80 else p["accent"])
             ph = get_ring_photo(pct_i, ring_sz, ring_st, p["card"], p["track"], col)
             self._photo_refs.append(ph)
             rcx = rx + ring_sz / 2.0
             rcy = gy + ring_sz / 2.0
-            c.create_image(rcx, rcy, image=ph)
-            c.create_text(rcx, rcy, text=str(pct_i), fill=p["text"], font=self._f_mono(9))
+            c.create_image(rcx, rcy, image=ph, **kw)
+            c.create_text(rcx, rcy, text=str(pct_i), fill=p["text"], font=self._f_mono(9), **kw)
             tx = rx + ring_sz + 8
-            c.create_text(tx, gy + 14, text=top_t, anchor="w", fill=p["text"], font=self._f_ui(9))
-            c.create_text(tx, gy + 30, text=sub_t, anchor="w", fill=p["muted"], font=self._f_mono(8))
+            c.create_text(tx, gy + 14, text=top_t, anchor="w", fill=p["text"], font=self._f_ui(9), **kw)
+            c.create_text(tx, gy + 30, text=sub_t, anchor="w", fill=p["muted"], font=self._f_mono(8), **kw)
 
         y += sys_h + 6
 
@@ -2963,18 +4797,18 @@ class NochiApp:
         devs = [d for d in self.devices_data if d.get("connected")][:4]
         pad_x, pad_y, gap, cell_h = 6, 6, 4, 38
         dev_h = (26 + cell_h + pad_y) if devs else 48
-        self._draw_rrect(pad, y, W - pad, y + dev_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"])
+        self._draw_rrect(ox + pad, y, ox + W - pad, y + dev_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
 
         c.create_text(
-            pad + 10, y + 13,
+            ox + pad + 10, y + 13,
             text=f"DEVICES ({len(devs)})" if devs else "DEVICES",
-            fill=p["text"], font=self._f_ui(9), anchor="w",
+            fill=p["text"], font=self._f_ui(9), anchor="w", **kw,
         )
         self._draw_btn(
-            W - pad - 58, y + 4, W - pad - 8, y + 22,
+            ox + W - pad - 58, y + 4, ox + W - pad - 8, y + 22,
             "..." if self._batt_ui_busy else "SCAN",
             lambda: self._trigger_batt_poll(force=True, reason="manual"),
-            r=4, font=self._f_ui(7), parent_bg=p["card"],
+            r=4, font=self._f_ui(7), parent_bg=p["card"], tags=page_tag, register_hb=register_hb,
         )
 
         if devs:
@@ -2994,7 +4828,7 @@ class NochiApp:
             max_name_len = max(5, int(avail_tx_w // char_w_name))
             max_tr_len = max(5, int(avail_tx_w // char_w_tr))
             for idx, d in enumerate(devs):
-                dx1 = pad + pad_x + idx * (cell_w + gap)
+                dx1 = ox + pad + pad_x + idx * (cell_w + gap)
                 dx2 = dx1 + cell_w
                 dy1 = y + 26
                 dy2 = dy1 + cell_h
@@ -3009,7 +4843,7 @@ class NochiApp:
                     fg, out_c = p["warn"], p["warn"]
                 else:
                     fg, out_c = p["accent"], p["border"]
-                self._draw_rrect(dx1, dy1, dx2, dy2, 7, p["card"], p["inner"], out_c)
+                self._draw_rrect(dx1, dy1, dx2, dy2, 7, p["card"], p["inner"], out_c, tags=page_tag)
                 rcy = (dy1 + dy2) / 2
                 d_name = str(d.get("name") or d.get("full_name") or "DEV")
                 disp_name = d_name[:max_name_len]
@@ -3039,29 +4873,29 @@ class NochiApp:
                     rph = get_ring_photo(100, 26, 2, p["inner"], p["track"], p["track"])
                     led = get_led_photo(12, p["inner"], "#4ade80", 0.55)
                     self._photo_refs.extend((rph, led))
-                    c.create_image(rcx, rcy, image=rph)
-                    c.create_image(rcx, rcy, image=led)
+                    c.create_image(rcx, rcy, image=rph, **kw)
+                    c.create_image(rcx, rcy, image=led, **kw)
                     c.create_text(tx, dy1 + 11, text=disp_name, anchor="w",
-                                  fill=p["text"], font=name_font)
+                                  fill=p["text"], font=name_font, **kw)
                     c.create_text(tx, dy1 + 25, text=disp_tr, anchor="w",
-                                  fill="#4ade80" if chg else p["muted"], font=tr_font)
+                                  fill="#4ade80" if chg else p["muted"], font=tr_font, **kw)
                 else:
                     pct_v = max(0, min(100, int(lv)))
                     rph = get_ring_photo(pct_v, 26, 3, p["inner"], p["track"], fg)
                     self._photo_refs.append(rph)
-                    c.create_image(rcx, rcy, image=rph)
+                    c.create_image(rcx, rcy, image=rph, **kw)
                     if pct_v < 100:
                         c.create_text(rcx, rcy, text=str(pct_v),
-                                      fill=p["text"], font=self._f_mono(7))
+                                      fill=p["text"], font=self._f_mono(7), **kw)
                     c.create_text(tx, dy1 + 11, text=disp_name, anchor="w",
-                                  fill=p["text"], font=name_font)
+                                  fill=p["text"], font=name_font, **kw)
                     c.create_text(tx, dy1 + 25, text=disp_tr, anchor="w",
-                                  fill="#4ade80" if chg else p["muted"], font=tr_font)
+                                  fill="#4ade80" if chg else p["muted"], font=tr_font, **kw)
         else:
             c.create_text(
-                pad + 12, y + 35,
+                ox + pad + 12, y + 35,
                 text="Scanning devices..." if self._batt_ui_busy else "No active wireless devices",
-                anchor="w", fill=p["muted"], font=self._f_mono(8),
+                anchor="w", fill=p["muted"], font=self._f_mono(8), **kw,
             )
         y += dev_h + 6
 
@@ -3100,14 +4934,15 @@ class NochiApp:
         # ===========================================================
         now_m = time.monotonic()
         if not show_quota_sec:
-            self._quota_vp_box = None
-            self._quota_sb_geom = None
-            self._quota_scroll_y = 0
-            self._quota_max_scroll = 0
-            self._quota_total_h = 0
-            self._q_canvas.delete("all")
-            self._q_photo_refs = []
-            self._q_hitboxes = []
+            if not sliding:
+                self._quota_vp_box = None
+                self._quota_sb_geom = None
+                self._quota_scroll_y = 0
+                self._quota_max_scroll = 0
+                self._quota_total_h = 0
+                self._q_canvas.delete("all")
+                self._q_photo_refs = []
+                self._q_hitboxes = []
         else:
             n_acc = len(self.quota_results)
             acc_h = 76
@@ -3144,7 +4979,7 @@ class NochiApp:
                 })
             n_cards = len(display_cards)
 
-            # Precompute available height so CFG + PASS + AGENTS stay comfortably visible
+            # Precompute available height so PASS + AGENTS stay comfortably visible
             if not show_agents_sec:
                 ag_reserved = 0
             elif not self._agents_expanded:
@@ -3164,7 +4999,6 @@ class NochiApp:
                 avail_h = max(120, wb_a - mt_a - 24)
             reserved_other_h = (
                 (hdr_h + 2)
-                + (cfg_h + 6 if self._settings_open else 0)
                 + (sys_h + 6)
                 + ((70 + 6) if devs else (48 + 6))
                 + 38
@@ -3183,55 +5017,65 @@ class NochiApp:
             needs_scroll = (n_cards > 0 and q_total_h > max_quota_body_h)
             vp_h = max_quota_body_h if needs_scroll else q_total_h
             q_h = 26 + vp_h + 6
-            self._draw_rrect(pad, y, W - pad, y + q_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"])
+            self._draw_rrect(ox + pad, y, ox + W - pad, y + q_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
 
             q_hdr_txt = f"QUOTA ({n_acc})" if n_acc else "QUOTA"
             q_hdr_font = self._f_ui(9)
-            c.create_text(pad + 10, y + 13, text=q_hdr_txt,
-                          fill=p["text"], font=q_hdr_font, anchor="w")
+            c.create_text(ox + pad + 10, y + 13, text=q_hdr_txt,
+                          fill=p["text"], font=q_hdr_font, anchor="w", **kw)
             if self._new_slot_badge_text and now_m < self._new_slot_badge_until:
-                badge_x = pad + 10 + self._measure_text(q_hdr_font, q_hdr_txt) + 8
+                badge_x = ox + pad + 10 + self._measure_text(q_hdr_font, q_hdr_txt) + 8
                 c.create_text(badge_x, y + 13, text=self._new_slot_badge_text,
-                              fill="#4ade80", font=self._f_mono(8), anchor="w")
+                              fill="#4ade80", font=self._f_mono(8), anchor="w", **kw)
 
-            self._draw_btn(W - pad - 54, y + 4, W - pad - 8, y + 22, "..." if self._quota_busy else "SYNC",
-                           lambda: self._refresh_quota_async(manual=True), r=4, font=self._f_ui(7), parent_bg=p["card"])
+            self._draw_btn(
+                ox + W - pad - 54, y + 4, ox + W - pad - 8, y + 22,
+                "..." if self._quota_busy else "SYNC",
+                lambda: self._refresh_quota_async(manual=True),
+                r=4, font=self._f_ui(7), parent_bg=p["card"], tags=page_tag, register_hb=register_hb,
+            )
             status_txt = self._quota_notice if (self._quota_notice and now_m < self._quota_notice_until) else self._quota_time_str
             status_col = p["accent"] if (self._quota_notice and now_m < self._quota_notice_until) else p["muted"]
-            c.create_text(W - pad - 60, y + 13, text=status_txt, anchor="e",
-                          fill=status_col, font=self._f_mono(8))
+            c.create_text(ox + W - pad - 60, y + 13, text=status_txt, anchor="e",
+                          fill=status_col, font=self._f_mono(8), **kw)
 
             ay0 = y + 26
-            self._quota_vp_box = (pad, y, W - pad, y + q_h)
-            self._q_canvas.delete("all")
-            self._q_photo_refs = []
-            self._q_hitboxes = []
-            self._quota_sb_geom = None
+            if not sliding:
+                self._quota_vp_box = (pad, y, W - pad, y + q_h)
+                self._q_canvas.delete("all")
+                self._q_photo_refs = []
+                self._q_hitboxes = []
+                self._quota_sb_geom = None
 
             if not display_cards:
-                self._quota_scroll_y = 0
-                self._quota_max_scroll = 0
-                self._quota_total_h = 0
-                c.create_text(pad + 12, ay0 + 12, text="Loading accounts..." if self._quota_busy else "No accounts found",
-                              fill=p["muted"], font=self._f_mono(8), anchor="w")
+                if not sliding:
+                    self._quota_scroll_y = 0
+                    self._quota_max_scroll = 0
+                    self._quota_total_h = 0
+                c.create_text(ox + pad + 12, ay0 + 12, text="Loading accounts..." if self._quota_busy else "No accounts found",
+                              fill=p["muted"], font=self._f_mono(8), anchor="w", **kw)
             else:
                 best_idx = self._best_quota_index(display_cards)
 
                 inner_q_w = (W - 2 * pad) - (24 if needs_scroll else 16)
-                if needs_scroll:
+                use_q_child = (needs_scroll and not sliding)
+                if use_q_child:
                     target_c = self._q_canvas
                     target_refs = self._q_photo_refs
                     target_hb = self._q_hitboxes
                     orig_x, orig_y = 0, 0
+                    card_tag = None
                     target_c.configure(bg=p["card"])
                 else:
                     target_c = c
                     target_refs = self._photo_refs
-                    target_hb = self._hitboxes
-                    orig_x, orig_y = pad + 8, ay0
-                    self._quota_scroll_y = 0
-                    self._quota_max_scroll = 0
-                    self._quota_total_h = 0
+                    target_hb = self._hitboxes if register_hb else None
+                    orig_x, orig_y = ox + pad + 8, ay0
+                    card_tag = page_tag
+                    if not sliding:
+                        self._quota_scroll_y = 0
+                        self._quota_max_scroll = 0
+                        self._quota_total_h = 0
 
                 def _is_new_acc(qr_item):
                     if now_m >= self._new_slot_badge_until:
@@ -3241,15 +5085,18 @@ class NochiApp:
 
                 rest_indices = list(range(n_cards))
                 first_grid_row = 0
+                max_slide_y = (ay0 + vp_h) if (needs_scroll and sliding) else None
                 if n_cards % 2 == 1:
                     hero_idx = best_idx if best_idx >= 0 else 0
                     hero_qr = display_cards[hero_idx]
                     hero_best = (hero_idx == best_idx)
-                    self._draw_quota_card(
-                        target_c, target_refs, target_hb,
-                        orig_x, orig_y, orig_x + inner_q_w, orig_y + acc_h,
-                        hero_qr, account_indices.get(id(hero_qr), hero_idx), hero_best, _is_new_acc(hero_qr), True, W,
-                    )
+                    if max_slide_y is None or (orig_y + acc_h) <= max_slide_y + 2:
+                        self._draw_quota_card(
+                            target_c, target_refs, target_hb,
+                            orig_x, orig_y, orig_x + inner_q_w, orig_y + acc_h,
+                            hero_qr, account_indices.get(id(hero_qr), hero_idx), hero_best, _is_new_acc(hero_qr), True, W,
+                            tags=card_tag,
+                        )
                     rest_indices.remove(hero_idx)
                     first_grid_row = 1
 
@@ -3259,14 +5106,17 @@ class NochiApp:
                     rr, cc = divmod(gi, 2)
                     qx1 = orig_x + cc * (sub_w + gap_q)
                     qy1 = orig_y + (first_grid_row + rr) * (acc_h + row_gap_q)
+                    if max_slide_y is not None and (qy1 + acc_h) > max_slide_y + 2:
+                        continue
                     is_best = (i == best_idx)
                     self._draw_quota_card(
                         target_c, target_refs, target_hb,
                         qx1, qy1, qx1 + sub_w, qy1 + acc_h,
                         qr, account_indices.get(id(qr), i), is_best, _is_new_acc(qr), False, W,
+                        tags=card_tag,
                     )
 
-                if needs_scroll:
+                if use_q_child:
                     self._quota_total_h = q_total_h
                     self._quota_max_scroll = max(0, q_total_h - vp_h)
                     self._quota_scroll_y = max(0, min(self._quota_scroll_y, self._quota_max_scroll))
@@ -3282,6 +5132,11 @@ class NochiApp:
                     thumb_h = max(24, int(round((sb_y2 - sb_y1) * (vp_h / float(q_total_h)))))
                     self._quota_sb_geom = (sb_x, sb_y1, sb_y2, thumb_h)
                     self._draw_quota_sb_thumb()
+                elif needs_scroll and sliding:
+                    sb_x = ox + W - pad - 9
+                    sb_y1 = ay0 + 2
+                    sb_y2 = ay0 + vp_h - 2
+                    c.create_line(sb_x, sb_y1, sb_x, sb_y2, fill=p["track"], width=4, capstyle=tk.ROUND, **kw)
 
             y += q_h + 6
 
@@ -3290,49 +5145,53 @@ class NochiApp:
         # ===========================================================
         if show_pass_sec:
             pass_h = 86
-            self._draw_rrect(pad, y, W - pad, y + pass_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"])
-            c.create_text(pad + 10, y + 12, text="PASS", fill=p["text"], font=self._f_ui(9), anchor="w")
-            bx4 = pad + 52
+            self._draw_rrect(ox + pad, y, ox + W - pad, y + pass_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+            c.create_text(ox + pad + 10, y + 12, text="PASS", fill=p["text"], font=self._f_ui(9), anchor="w", **kw)
+            bx4 = ox + pad + 52
             for ln in (12, 16, 20):
                 def _set_len(l=ln):
                     self.pass_len = l
                     self._gen_pass_and_copy()
                 self._draw_btn(bx4, y + 4, bx4 + 28, y + 20, str(ln), _set_len,
-                               active=(self.pass_len == ln), r=4, font=self._f_mono(7), parent_bg=p["card"])
+                               active=(self.pass_len == ln), r=4, font=self._f_mono(7), parent_bg=p["card"],
+                               tags=page_tag, register_hb=register_hb)
                 bx4 += 32
 
             now_m = time.monotonic()
             copy_lbl = self._copy_status if (now_m < self._copy_until) else ""
             if copy_lbl:
-                c.create_text(W - pad - 10, y + 12, text=copy_lbl, anchor="e", fill=p["accent"], font=self._f_mono(8))
+                c.create_text(ox + W - pad - 10, y + 12, text=copy_lbl, anchor="e", fill=p["accent"], font=self._f_mono(8), **kw)
 
             py1, py2 = y + 26, y + 52
             gen_w = 60
-            px1, px2 = pad + 8, W - pad - gen_w - 14
-            self._draw_rrect(px1, py1, px2, py2, 6, p["card"], p["inner"], p["border"])
+            px1, px2 = ox + pad + 8, ox + W - pad - gen_w - 14
+            self._draw_rrect(px1, py1, px2, py2, 6, p["card"], p["inner"], p["border"], tags=page_tag)
             c.create_text((px1 + px2) / 2, (py1 + py2) / 2, text=self.current_pass or "---",
-                          fill=p["text"], font=self._f_mono(11), anchor="center")
+                          fill=p["text"], font=self._f_mono(11), anchor="center", **kw)
+
             def _copy_pass():
                 self._copy_to_clipboard(self.current_pass, sensitive=True)
                 self._copy_status = f"COPIED {time.strftime('%H:%M:%S')}"
                 self._copy_until  = time.monotonic() + 3.0
                 self._render()
-            self._hb(px1, py1, px2, py2, _copy_pass)
-            self._draw_btn(W - pad - gen_w - 8, py1, W - pad - 8, py2, "GEN", self._gen_pass_and_copy,
-                           active=True, r=6, font=self._f_ui(9), parent_bg=p["card"])
+
+            if register_hb:
+                self._hb(px1, py1, px2, py2, _copy_pass)
+            self._draw_btn(ox + W - pad - gen_w - 8, py1, ox + W - pad - 8, py2, "GEN", self._gen_pass_and_copy,
+                           active=True, r=6, font=self._f_ui(9), parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
 
             # 3 horizontal history slots
             hy1, hy2 = y + 58, y + 78
             h_gap = 4
             hw = ((W - 2 * pad) - 16 - 2 * h_gap) / 3.0
             for idx in range(3):
-                hx1 = pad + 8 + idx * (hw + h_gap)
+                hx1 = ox + pad + 8 + idx * (hw + h_gap)
                 hx2 = hx1 + hw
                 val = self.pass_history[idx] if idx < len(self.pass_history) else "---"
-                self._draw_rrect(hx1, hy1, hx2, hy2, 5, p["card"], p["inner"], p["border"])
+                self._draw_rrect(hx1, hy1, hx2, hy2, 5, p["card"], p["inner"], p["border"], tags=page_tag)
                 c.create_text((hx1 + hx2) / 2, (hy1 + hy2) / 2, text=val,
-                              fill=p["muted"], font=self._f_mono(7 if len(val) > 12 else 8))
-                if val != "---":
+                              fill=p["muted"], font=self._f_mono(7 if len(val) > 12 else 8), **kw)
+                if val != "---" and register_hb:
                     def _copy_h(hh=val):
                         self._copy_to_clipboard(hh, sensitive=True)
                         self._copy_status = f"COPIED {time.strftime('%H:%M:%S')}"
@@ -3355,25 +5214,27 @@ class NochiApp:
 
             if not self._agents_expanded:
                 bar_h = 28
-                self._draw_rrect(pad, y, W - pad, y + bar_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"])
+                self._draw_rrect(ox + pad, y, ox + W - pad, y + bar_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
                 dot_c = "#38bdf8" if run_c > 0 else ("#4ade80" if done_c > 0 else (p["warn"] if wait_c > 0 else p["track"]))
                 pulse_hi = (self._pulse_phase % 2 == 1)
                 ag_glow = (1.0 if pulse_hi else 0.3) if (run_c > 0 or done_c > 0) else (0.35 if wait_c > 0 else 0.0)
                 ld = get_led_photo(10, p["card"], dot_c, ag_glow)
                 self._photo_refs.append(ld)
-                c.create_image(pad + 14, y + bar_h / 2, image=ld)
-                c.create_text(pad + 26, y + bar_h / 2, text="AGENTS", fill=p["text"], font=self._f_ui(9), anchor="w")
+                c.create_image(ox + pad + 14, y + bar_h / 2, image=ld, **kw)
+                c.create_text(ox + pad + 26, y + bar_h / 2, text="AGENTS", fill=p["text"], font=self._f_ui(9), anchor="w", **kw)
                 parts = []
                 if run_c > 0: parts.append(f"{run_c} RUN")
                 if done_c > 0: parts.append(f"{done_c} DONE")
                 if wait_c > 0: parts.append(f"{wait_c} WAIT")
                 if not parts: parts.append(f"{idle_c} IDLE" if idle_c > 0 else "IDLE")
                 part_col = "#7dd3fc" if run_c > 0 else ("#4ade80" if done_c > 0 else p["muted"])
-                c.create_text(pad + 90, y + bar_h / 2, text=" | ".join(parts),
-                              fill=part_col, font=self._f_mono(8), anchor="w")
-                self._draw_btn(W - pad - 30, y + 5, W - pad - 8, y + 23, "v", _toggle_ag,
-                               r=4, font=self._f_mono(8), muted=True, parent_bg=p["card"])
-                self._hb(pad, y, W - pad - 32, y + bar_h, _toggle_ag)
+                c.create_text(ox + pad + 90, y + bar_h / 2, text=" | ".join(parts),
+                              fill=part_col, font=self._f_mono(8), anchor="w", **kw)
+                self._draw_btn(ox + W - pad - 30, y + 5, ox + W - pad - 8, y + 23, "v", _toggle_ag,
+                               r=4, font=self._f_mono(8), muted=True, parent_bg=p["card"],
+                               tags=page_tag, register_hb=register_hb)
+                if register_hb:
+                    self._hb(ox + pad, y, ox + W - pad - 32, y + bar_h, _toggle_ag)
                 y += bar_h + 10
             else:
                 _st_rank = {"RUN": 0, "DONE": 1, "WAIT": 2}
@@ -3383,13 +5244,13 @@ class NochiApp:
                 )[:6]
                 row_count = sum(1 + min(len(g.get("children", [])), 5) for g in groups)
                 ag_h = 28 + (20 if ticker else 0) + max(1, row_count) * 24 + 10
-                self._draw_rrect(pad, y, W - pad, y + ag_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"])
+                self._draw_rrect(ox + pad, y, ox + W - pad, y + ag_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
                 dot_c = "#38bdf8" if run_c > 0 else ("#4ade80" if done_c > 0 else (p["warn"] if wait_c > 0 else p["track"]))
                 pulse_hi = (self._pulse_phase % 2 == 1)
                 ag_glow = (1.0 if pulse_hi else 0.3) if (run_c > 0 or done_c > 0) else (0.35 if wait_c > 0 else 0.0)
                 ld = get_led_photo(10, p["card"], dot_c, ag_glow)
                 self._photo_refs.append(ld)
-                c.create_image(pad + 14, y + 13, image=ld)
+                c.create_image(ox + pad + 14, y + 13, image=ld, **kw)
                 if done_c > 0:
                     hdr_parts = []
                     if run_c > 0: hdr_parts.append(f"{run_c} RUN")
@@ -3398,52 +5259,99 @@ class NochiApp:
                     ag_hdr_title = "AGENTS (%s)" % (" / ".join(hdr_parts))
                 else:
                     ag_hdr_title = f"AGENTS ({run_c} RUN / {wait_c} WAIT)"
-                c.create_text(pad + 26, y + 13, text=ag_hdr_title,
-                              fill=p["text"], font=self._f_ui(9), anchor="w")
-                self._draw_btn(W - pad - 30, y + 5, W - pad - 8, y + 23, "^", _toggle_ag,
-                               r=4, font=self._f_mono(8), muted=True, parent_bg=p["card"])
-                self._hb(pad, y, W - pad - 32, y + 26, _toggle_ag)
+                c.create_text(ox + pad + 26, y + 13, text=ag_hdr_title,
+                              fill=p["text"], font=self._f_ui(9), anchor="w", **kw)
+                self._draw_btn(ox + W - pad - 30, y + 5, ox + W - pad - 8, y + 23, "^", _toggle_ag,
+                               r=4, font=self._f_mono(8), muted=True, parent_bg=p["card"],
+                               tags=page_tag, register_hb=register_hb)
+                if register_hb:
+                    self._hb(ox + pad, y, ox + W - pad - 32, y + 26, _toggle_ag)
                 cy_a = y + 26
                 if ticker:
-                    c.create_text(pad + 10, cy_a + 8, text=ticker[:68], fill=p["muted"], font=self._f_mono(8), anchor="w")
+                    c.create_text(ox + pad + 10, cy_a + 8, text=ticker[:68], fill=p["muted"], font=self._f_mono(8), anchor="w", **kw)
                     cy_a += 20
                 if not groups:
-                    c.create_text(pad + 12, cy_a + 10, text="No active agent sessions",
-                                  fill=p["muted"], font=self._f_mono(8), anchor="w")
+                    c.create_text(ox + pad + 12, cy_a + 10, text="No active agent sessions",
+                                  fill=p["muted"], font=self._f_mono(8), anchor="w", **kw)
                 else:
                     for grp in groups:
                         st = grp.get("state", "IDLE")
                         scol = "#7dd3fc" if st == "RUN" else ("#4ade80" if st == "DONE" else (p["warn"] if st == "WAIT" else p["muted"]))
-                        self._draw_rrect(pad + 8, cy_a, W - pad - 8, cy_a + 21, 5, p["card"], p["inner"], p["border"])
+                        self._draw_rrect(ox + pad + 8, cy_a, ox + W - pad - 8, cy_a + 21, 5, p["card"], p["inner"], p["border"], tags=page_tag)
                         row_dot_c = "#38bdf8" if st == "RUN" else ("#4ade80" if st == "DONE" else (p["warn"] if st == "WAIT" else p["muted"]))
                         row_glow = (1.0 if pulse_hi else 0.25) if st in ("RUN", "DONE") else (0.40 if st == "WAIT" else 0.0)
                         rld = get_led_photo(8, p["inner"], row_dot_c, row_glow)
                         self._photo_refs.append(rld)
-                        c.create_image(pad + 16, cy_a + 10, image=rld)
-                        c.create_text(pad + 24, cy_a + 10, text=f"[{grp.get('kind','CHAT')}] {grp.get('title','')[:32]}",
-                                      fill=p["text"], font=self._f_ui(8), anchor="w")
-                        c.create_text(W - pad - 14, cy_a + 10, text=f"{st} {fmt_age_short(grp.get('ts', 0))}",
-                                      fill=scol, font=self._f_mono(8), anchor="e")
+                        c.create_image(ox + pad + 16, cy_a + 10, image=rld, **kw)
+                        c.create_text(ox + pad + 24, cy_a + 10, text=f"[{grp.get('kind','CHAT')}] {grp.get('title','')[:32]}",
+                                      fill=p["text"], font=self._f_ui(8), anchor="w", **kw)
+                        c.create_text(ox + W - pad - 14, cy_a + 10, text=f"{st} {fmt_age_short(grp.get('ts', 0))}",
+                                      fill=scol, font=self._f_mono(8), anchor="e", **kw)
                         cy_a += 24
                         for ch in grp.get("children", [])[:5]:
                             cs = ch.get("state", "IDLE")
                             cc = "#7dd3fc" if cs == "RUN" else ("#4ade80" if cs == "DONE" else (p["warn"] if cs == "WAIT" else p["muted"]))
-                            c.create_rectangle(pad + 16, cy_a + 3, pad + 18, cy_a + 18, fill=cc, outline="")
-                            c.create_text(pad + 24, cy_a + 10, text=str(ch.get("name", ""))[:26],
-                                          fill=p["text"], font=self._f_mono(8), anchor="w")
-                            c.create_text(W - pad - 14, cy_a + 10, text=f"{ch.get('meta','')} {cs} {fmt_age_short(ch.get('ts', 0))}",
-                                          fill=cc, font=self._f_mono(8), anchor="e")
+                            c.create_rectangle(ox + pad + 16, cy_a + 3, ox + pad + 18, cy_a + 18, fill=cc, outline="", **kw)
+                            c.create_text(ox + pad + 24, cy_a + 10, text=str(ch.get("name", ""))[:26],
+                                          fill=p["text"], font=self._f_mono(8), anchor="w", **kw)
+                            c.create_text(ox + W - pad - 14, cy_a + 10, text=f"{ch.get('meta','')} {cs} {fmt_age_short(ch.get('ts', 0))}",
+                                          fill=cc, font=self._f_mono(8), anchor="e", **kw)
                             cy_a += 24
                 y += ag_h + 10
+        return y
 
-        self._content_h = int(y + self._scroll_y)
+    def _render(self):
+        if not self._alive:
+            return
+        c = self.canvas
+        p = self.pal
+        self._photo_refs = []
+        self._hitboxes   = []
+        self._slider_box = None
+        self._vol_slider_box = None
+        self._seek_slider_box = None
+        if self.active_tab == "media" and not self.show_media:
+            self.active_tab = "home"
+        c.configure(bg=p["bg"])
+        c.delete("all")
+
+        W = self._canvas_w
+        H = self._canvas_h
+        pad = 10
+        y0 = self._panel_top_inset
+        hdr_h = 38
+
+        # Outer subtle hairline frame along sides & bottom so OLED island stands out cleanly
+        c.create_rectangle(0, 0, W, max(H, self._content_h), fill=p["bg"], outline="")
+
+        if self.active_tab != "home":
+            self._quota_vp_box = None
+            self._quota_sb_geom = None
+            self._quota_scroll_y = 0
+            self._quota_max_scroll = 0
+            self._quota_total_h = 0
+            self._q_canvas.delete("all")
+            self._q_photo_refs = []
+            self._q_hitboxes = []
+
+        y = y0 + hdr_h + 2 - self._scroll_y
+        end_y = self._render_page_by_name(self.active_tab, y, W, pad, ox=0, page_tag="page_cur", sliding=False, register_hb=True)
+
+        # Render fixed Dynamic Island header on top and give its hitboxes priority
+        page_hbs = self._hitboxes
+        self._hitboxes = []
+        self._render_header(W, pad, y0, hdr_h, active_tab_override=self.active_tab, register_hb=True)
+        c.tag_raise("hdr")
+        self._hitboxes.extend(page_hbs)
+
+        self._content_h = int(end_y + self._scroll_y)
         c.config(scrollregion=(0, 0, W, max(self._content_h, H)))
 
     # -----------------------------------------------------------------------
     # Canvas events
     # -----------------------------------------------------------------------
     def _on_canvas_configure(self, event):
-        if self._animating:
+        if self._animating or self._slide_busy:
             return
         new_w = max(event.width, 480)
         new_h = max(event.height, 200)
@@ -3464,12 +5372,27 @@ class NochiApp:
             self._panel.focus_force()
         except Exception:
             pass
-        # Check slider
+        # Check sliders (opacity, volume, seek)
         if self._slider_box:
             x1s, y1s, x2s, y2s = self._slider_box
-            if x1s <= event.x <= x2s and y1s <= event.y <= y2s:
+            if (x1s - 6) <= event.x <= (x2s + 6) and y1s <= event.y <= y2s:
+                self._drag_target = "opacity"
                 self._dragging_slider = True
                 self._update_slider(event.x)
+                return
+        if self._vol_slider_box:
+            x1v, y1v, x2v, y2v = self._vol_slider_box
+            if (x1v - 6) <= event.x <= (x2v + 6) and y1v <= event.y <= y2v:
+                self._drag_target = "vol"
+                self._dragging_slider = True
+                self._update_vol_slider(event.x, immediate=True)
+                return
+        if self._seek_slider_box:
+            x1k, y1k, x2k, y2k = self._seek_slider_box
+            if (x1k - 6) <= event.x <= (x2k + 6) and y1k <= event.y <= y2k:
+                self._drag_target = "seek"
+                self._dragging_slider = True
+                self._update_seek_slider(event.x)
                 return
         # Hitbox checks
         for (hx1, hy1, hx2, hy2, action) in self._hitboxes:
@@ -3479,26 +5402,44 @@ class NochiApp:
                 except Exception:
                     pass
                 return
-        if _acked_stripped and self._is_open and not self._animating:
+        if _acked_stripped and self._is_open and not self._animating and not self._slide_busy:
             self._render()
             self._fit_panel_size()
 
     def _on_drag(self, event):
-        if self._dragging_slider and self._slider_box:
+        if self._drag_target == "opacity" and self._slider_box:
             self._update_slider(event.x)
+        elif self._drag_target == "vol" and self._vol_slider_box:
+            self._update_vol_slider(event.x, immediate=False)
+        elif self._drag_target == "seek" and self._seek_slider_box:
+            self._update_seek_slider(event.x)
 
     def _on_release(self, event):
-        if self._dragging_slider:
-            self._dragging_slider = False
+        tgt = self._drag_target
+        if not tgt and not self._dragging_slider:
+            return
+        self._drag_target = None
+        self._dragging_slider = False
+        if tgt == "opacity":
             _save_config(self)
+        elif tgt == "vol":
+            self._update_vol_slider(event.x, immediate=True)
+            self._trigger_media_poll_soon(160)
+        elif tgt == "seek":
+            frac = self._seek_drag_frac
+            self._seek_drag_frac = None
+            if frac is not None:
+                self._media_action("seek_fraction", frac)
 
     def _on_motion(self, event):
         self._pointer_inside = True
         over = False
-        if self._slider_box:
-            x1s, y1s, x2s, y2s = self._slider_box
-            if (x1s - 6) <= event.x <= (x2s + 6) and y1s <= event.y <= y2s:
-                over = True
+        for sbox in (self._slider_box, self._vol_slider_box, self._seek_slider_box):
+            if sbox:
+                x1s, y1s, x2s, y2s = sbox
+                if (x1s - 6) <= event.x <= (x2s + 6) and y1s <= event.y <= y2s:
+                    over = True
+                    break
         if not over:
             for (hx1, hy1, hx2, hy2, _) in self._hitboxes:
                 if hx1 <= event.x <= hx2 and hy1 <= event.y <= hy2:
@@ -3508,8 +5449,132 @@ class NochiApp:
         if self.canvas.cget("cursor") != cur:
             self.canvas.configure(cursor=cur)
 
+    def _on_wing_click(self, side, event):
+        wing = self._wings.get(side)
+        if wing is None:
+            return
+        self._engaged = True
+        self._drag_wing = None
+        try:
+            wing.win.focus_force()
+        except Exception:
+            pass
+        if wing.slider_box:
+            x1s, y1s, x2s, y2s = wing.slider_box
+            if (x1s - 6) <= event.x <= (x2s + 6) and y1s <= event.y <= y2s:
+                self._drag_wing = side
+                self._drag_target = "opacity"
+                self._dragging_slider = True
+                self._update_slider(event.x, sbox=wing.slider_box)
+                return
+        if wing.vol_slider_box:
+            x1v, y1v, x2v, y2v = wing.vol_slider_box
+            if (x1v - 6) <= event.x <= (x2v + 6) and y1v <= event.y <= y2v:
+                self._drag_wing = side
+                self._drag_target = "vol"
+                self._dragging_slider = True
+                self._update_vol_slider(event.x, immediate=True, sbox=wing.vol_slider_box)
+                return
+        if wing.seek_slider_box:
+            x1k, y1k, x2k, y2k = wing.seek_slider_box
+            if (x1k - 6) <= event.x <= (x2k + 6) and y1k <= event.y <= y2k:
+                self._drag_wing = side
+                self._drag_target = "seek"
+                self._dragging_slider = True
+                self._update_seek_slider(event.x, sbox=wing.seek_slider_box)
+                return
+        for sbox in wing.app_vol_sliders:
+            x1a, y1a, x2a, y2a, _, _ = sbox
+            if (x1a - 6) <= event.x <= (x2a + 6) and y1a <= event.y <= y2a:
+                self._drag_wing = side
+                self._drag_target = "app_vol"
+                self._drag_app_slider = sbox
+                self._dragging_slider = True
+                self._update_app_vol_slider(event.x, immediate=True, sbox=sbox)
+                return
+        for (hx1, hy1, hx2, hy2, action) in list(wing.hitboxes):
+            if hx1 <= event.x <= hx2 and hy1 <= event.y <= hy2:
+                try:
+                    action()
+                except Exception as ex:
+                    log_line(f"wing {side} click err: {ex}")
+                return
+        if side == "cfg" and self._cfg_open_dd is not None:
+            self._cfg_open_dd = None
+            self._render_all_open()
+
+    def _on_wing_drag(self, side, event):
+        wing = self._wings.get(side)
+        if wing is None or self._drag_wing != side:
+            return
+        if self._drag_target == "opacity" and wing.slider_box:
+            self._update_slider(event.x, sbox=wing.slider_box)
+        elif self._drag_target == "vol" and wing.vol_slider_box:
+            self._update_vol_slider(event.x, immediate=False, sbox=wing.vol_slider_box)
+        elif self._drag_target == "seek" and wing.seek_slider_box:
+            self._update_seek_slider(event.x, sbox=wing.seek_slider_box)
+        elif self._drag_target == "app_vol" and self._drag_app_slider:
+            self._update_app_vol_slider(event.x, immediate=False, sbox=self._drag_app_slider)
+
+    def _on_wing_release(self, side, event):
+        wing = self._wings.get(side)
+        tgt = self._drag_target
+        if not tgt and not self._dragging_slider:
+            return
+        self._drag_wing = None
+        self._drag_target = None
+        self._dragging_slider = False
+        if tgt == "opacity":
+            _save_config(self)
+        elif tgt == "vol":
+            self._update_vol_slider(event.x, immediate=True, sbox=(wing.vol_slider_box if wing else None))
+            self._trigger_media_poll_soon(160)
+        elif tgt == "seek":
+            frac = self._seek_drag_frac
+            self._seek_drag_frac = None
+            if frac is not None:
+                self._media_action("seek_fraction", frac)
+        elif tgt == "app_vol":
+            sbox = self._drag_app_slider
+            self._drag_app_slider = None
+            if sbox is not None:
+                self._update_app_vol_slider(event.x, immediate=True, sbox=sbox)
+                self._trigger_media_poll_soon(160)
+
+    def _on_wing_motion(self, side, event):
+        wing = self._wings.get(side)
+        if wing is None:
+            return
+        self._pointer_inside = True
+        over = False
+        for sbox in (wing.slider_box, wing.vol_slider_box, wing.seek_slider_box):
+            if sbox:
+                x1s, y1s, x2s, y2s = sbox
+                if (x1s - 6) <= event.x <= (x2s + 6) and y1s <= event.y <= y2s:
+                    over = True
+                    break
+        if not over:
+            for sbox in wing.app_vol_sliders:
+                x1a, y1a, x2a, y2a, _, _ = sbox
+                if (x1a - 6) <= event.x <= (x2a + 6) and y1a <= event.y <= y2a:
+                    over = True
+                    break
+        if not over:
+            for (hx1, hy1, hx2, hy2, _) in wing.hitboxes:
+                if hx1 <= event.x <= hx2 and hy1 <= event.y <= hy2:
+                    over = True
+                    break
+        cur = "hand2" if over else ""
+        try:
+            if wing.canvas.cget("cursor") != cur:
+                wing.canvas.configure(cursor=cur)
+        except Exception:
+            pass
+
     def _on_wheel(self, event):
-        if self._quota_max_scroll > 0 and self._quota_vp_box:
+        if self._slide_busy:
+            return
+        if self.active_tab == "home" and self._quota_max_scroll > 0 and self._quota_vp_box:
             qx1, qy1, qx2, qy2 = self._quota_vp_box
             if qx1 <= event.x <= qx2 and qy1 <= event.y <= qy2:
                 self._on_quota_wheel(event)
@@ -3562,17 +5627,88 @@ class NochiApp:
         if self._q_canvas.cget("cursor") != cur:
             self._q_canvas.configure(cursor=cur)
 
-    def _update_slider(self, mx):
-        if not self._slider_box:
+    def _update_slider(self, mx, sbox=None):
+        box = sbox or self._slider_box
+        if not box:
             return
-        x1s, _, x2s, _ = self._slider_box
+        x1s, _, x2s, _ = box
         frac = max(0.0, min(1.0, (mx - x1s) / max(1, x2s - x1s)))
         self.opacity = round(0.60 + frac * 0.40, 2)
         try:
             self._panel.attributes("-alpha", self.opacity)
         except Exception:
             pass
-        self._render()
+        for _ws in ("media", "cfg"):
+            if self._wing_open.get(_ws):
+                try:
+                    self._wings[_ws].win.attributes("-alpha", self.opacity)
+                except Exception:
+                    pass
+        self._render_all_open()
+
+    def _update_vol_slider(self, mx, immediate=False, sbox=None):
+        box = sbox or self._vol_slider_box
+        if not box:
+            return
+        x1v, _, x2v, _ = box
+        frac = max(0.0, min(1.0, (mx - x1v) / max(1, x2v - x1v)))
+        if not isinstance(self._media_data, dict):
+            self._media_data = dict(_DEFAULT_MEDIA_DATA)
+        self._media_data["vol"] = frac
+        self._media_data["muted"] = False
+        self._render_all_open()
+        now_m = time.monotonic()
+        if immediate or (now_m - self._vol_drag_last_ts) >= 0.04:
+            self._vol_drag_last_ts = now_m
+            mon = self.media_mon
+            if mon is not None and hasattr(mon, "set_volume"):
+                def _apply_vol(f=frac):
+                    try:
+                        mon.set_volume(f)
+                    except Exception as ex:
+                        log_line(f"set_volume err: {ex}")
+                threading.Thread(target=_apply_vol, daemon=True, name="NochiVolSet").start()
+
+    def _update_seek_slider(self, mx, sbox=None):
+        box = sbox or self._seek_slider_box
+        if not box:
+            return
+        x1k, _, x2k, _ = box
+        frac = max(0.0, min(1.0, (mx - x1k) / max(1, x2k - x1k)))
+        self._seek_drag_frac = frac
+        self._render_all_open()
+
+    def _update_app_vol_slider(self, mx, immediate=False, sbox=None):
+        if not sbox:
+            return
+        x1a, _, x2a, _, pids, app_key = sbox
+        frac = max(0.0, min(1.0, (mx - x1a) / max(1, x2a - x1a)))
+        if isinstance(self._media_data, dict):
+            for av in (self._media_data.get("app_volumes") or []):
+                if av.get("key") == app_key or av.get("name") == app_key:
+                    av["vol"] = frac
+                    av["muted"] = False
+                    break
+        self._render_all_open()
+        now_m = time.monotonic()
+        if immediate or (now_m - self._app_vol_drag_last_ts) >= 0.04:
+            self._app_vol_drag_last_ts = now_m
+            mon = self.media_mon
+            if mon is not None and hasattr(mon, "set_app_volume"):
+                def _apply_av(p_ids=list(pids), f=frac):
+                    try:
+                        mon.set_app_volume(p_ids, f)
+                    except Exception as ex:
+                        log_line(f"set_app_volume err: {ex}")
+                threading.Thread(target=_apply_av, daemon=True, name="NochiAppVolSet").start()
+
+    def _open_bridge_install_guide(self):
+        guide = os.path.join(APP_DIR, "browser_bridge", "INSTALL.md")
+        try:
+            if os.path.isfile(guide):
+                os.startfile(guide)
+        except Exception:
+            pass
 
     # -----------------------------------------------------------------------
     # System tray
@@ -3606,7 +5742,7 @@ class NochiApp:
         self.autostart = not self.autostart
         set_autostart(self.autostart)
         _save_config(self)
-        if self._is_open:
+        if self._is_open and not self._animating and not self._slide_busy:
             self._render()
 
     # -----------------------------------------------------------------------
@@ -3621,10 +5757,31 @@ class NochiApp:
         self._batt_wake_evt.set()
         self._cancel_clip_clear_timer()
         self._clip_secret_digest = None
+        for _ws in ("media", "cfg"):
+            try:
+                self._cancel_wing_anim(_ws)
+                w = self._wings.get(_ws)
+                if w is not None:
+                    w.destroy()
+            except Exception:
+                pass
         try:
             clear_codex_ram_tokens()
         except Exception:
             pass
+        self._cancel_slide()
+        if self._media_poll_job is not None:
+            try:
+                self.root.after_cancel(self._media_poll_job)
+            except Exception:
+                pass
+            self._media_poll_job = None
+        if self._media_eq_job is not None:
+            try:
+                self.root.after_cancel(self._media_eq_job)
+            except Exception:
+                pass
+            self._media_eq_job = None
         if self._quota_subset_job is not None:
             try:
                 self.root.after_cancel(self._quota_subset_job)
@@ -3641,6 +5798,11 @@ class NochiApp:
         if hasattr(self.batt_mon, "stop"):
             try:
                 self.batt_mon.stop()
+            except Exception:
+                pass
+        if self.media_mon is not None and hasattr(self.media_mon, "stop"):
+            try:
+                self.media_mon.stop()
             except Exception:
                 pass
         hk_tid = self._hotkey_tid
@@ -3695,7 +5857,7 @@ class NochiApp:
             self.root.destroy()
         except Exception:
             pass
-        for _cname in ("_RING_CACHE", "_RRECT_CACHE", "_BTN_IMG_CACHE", "_DOT_CACHE", "_LED_CACHE", "_NOCHI_CACHE", "_NOCHI_RGBA_CACHE", "_PIL_FONT_CACHE", "_AGY_LOGO_CACHE", "_CODEX_LOGO_CACHE", "_CLAUDE_LOGO_CACHE"):
+        for _cname in ("_RING_CACHE", "_RRECT_CACHE", "_BTN_IMG_CACHE", "_DOT_CACHE", "_LED_CACHE", "_NOCHI_CACHE", "_NOCHI_RGBA_CACHE", "_PIL_FONT_CACHE", "_AGY_LOGO_CACHE", "_CODEX_LOGO_CACHE", "_CLAUDE_LOGO_CACHE", "_ALBUM_ART_CACHE", "_MEDIA_GLYPH_CACHE"):
             _cd = getattr(nochi_ui, _cname, None)
             if isinstance(_cd, dict):
                 _cd.clear()

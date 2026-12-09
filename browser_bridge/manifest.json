@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Nochi Media Bridge",
+  "version": "1.0.0",
+  "description": "Bridge web media playback state, timeline, and queue to Nochi.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "nochi-media-bridge@nochi.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "host_permissions": [
+    "http://127.0.0.1:38471/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://music.youtube.com/*",
+        "https://soundcloud.com/*",
+        "https://open.spotify.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

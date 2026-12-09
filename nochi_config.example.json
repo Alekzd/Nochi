@@ -12,5 +12,6 @@
   "batt_poll_sec": 300,
   "show_quota": "auto",
   "show_agents": "auto",
-  "show_pass": true
+  "show_pass": true,
+  "show_media": true
 }
