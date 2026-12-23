@@ -21,72 +21,72 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk
 # ==============================================================================
 THEMES = {
     "OLED": {
-        "bg":         "#000000",
-        "card":       "#0c0c10",
-        "inner":      "#131319",
-        "border":     "#262632",
-        "track":      "#22222c",
-        "btn":        "#1c1c24",
-        "btn_hover":  "#2b2b36",
+        "bg":         "#050507",
+        "card":       "#0e1015",
+        "inner":      "#161922",
+        "border":     "#1c202b",
+        "track":      "#232836",
+        "btn":        "#1b1f2a",
+        "btn_hover":  "#262c3b",
         "text":       "#f5f5f7",
-        "muted":      "#8e8e98",
+        "muted":      "#98a0b0",
         "accent":     "#e5e5ea",
         "accent_fg":  "#08080a",
         "warn":       "#f59e0b",
         "err":        "#ef4444",
-        "nochi_bg":   "#000000",
-        "nochi_border": "#2c2c38",
+        "nochi_bg":   "#050507",
+        "nochi_border": "#222736",
     },
     "Mono": {
         "bg":         "#121215",
-        "card":       "#19191e",
-        "inner":      "#141418",
-        "border":     "#32323e",
+        "card":       "#1a1a20",
+        "inner":      "#22222a",
+        "border":     "#282833",
         "track":      "#2c2c36",
         "btn":        "#26262f",
         "btn_hover":  "#383844",
         "text":       "#f0f0f3",
-        "muted":      "#8e8e9c",
+        "muted":      "#9696a4",
         "accent":     "#d8d8e0",
         "accent_fg":  "#121215",
         "warn":       "#d9a05b",
         "err":        "#e06c75",
         "nochi_bg":   "#121215",
-        "nochi_border": "#32323e",
+        "nochi_border": "#282833",
     },
     "Ice": {
-        "bg":         "#12141a",
-        "card":       "#181b22",
-        "inner":      "#13161c",
-        "border":     "#2d3546",
+        "bg":         "#101319",
+        "card":       "#171b24",
+        "inner":      "#1e2431",
+        "border":     "#242c3c",
         "track":      "#262c3a",
         "btn":        "#242936",
         "btn_hover":  "#353d50",
         "text":       "#eef2f8",
-        "muted":      "#8892a6",
+        "muted":      "#94a0b8",
         "accent":     "#7dd3fc",
-        "accent_fg":  "#12141a",
+        "accent_fg":  "#101319",
         "warn":       "#d9a05b",
         "err":        "#e06c75",
-        "nochi_bg":   "#12141a",
-        "nochi_border": "#2d3546",
+        "nochi_bg":   "#101319",
+        "nochi_border": "#242c3c",
     },
     "Mint": {
-        "bg":         "#121614",
-        "card":       "#181d1a",
-        "inner":      "#131715",
-        "border":     "#2d3a33",
+        "bg":         "#101513",
+        "card":       "#171e1b",
+        "inner":      "#1e2723",
+        "border":     "#24312b",
         "track":      "#25302a",
         "btn":        "#242d28",
         "btn_hover":  "#34423b",
         "text":       "#eef5f1",
-        "muted":      "#889990",
+        "muted":      "#92a59b",
         "accent":     "#6ee7b7",
-        "accent_fg":  "#121614",
+        "accent_fg":  "#101513",
         "warn":       "#d9a05b",
         "err":        "#e06c75",
-        "nochi_bg":   "#121614",
-        "nochi_border": "#2d3a33",
+        "nochi_bg":   "#101513",
+        "nochi_border": "#24312b",
     },
 }
 
@@ -752,6 +752,7 @@ _PIL_FONT_CACHE = {}
 _AGY_LOGO_CACHE = {}
 _CODEX_LOGO_CACHE = {}
 _CLAUDE_LOGO_CACHE = {}
+_OPENCODE_LOGO_CACHE = {}
 _ALBUM_ART_CACHE = OrderedDict()
 _ALBUM_ART_CACHE_MAX = 32
 _MEDIA_GLYPH_CACHE = OrderedDict()
@@ -1045,34 +1046,190 @@ def _draw_rgba_led(base_img, left_x, cy, led_size, scale, core_hex, glow_strengt
 
 
 def _calc_media_eq_heights(phase):
-    """Return 3 smooth mini-equalizer bar heights in logical px [4..11] for phase."""
+    """Return 5 smooth center-weighted waveform bar heights in logical px [3..13]."""
     step = int(phase) % _MEDIA_EQ_CYCLE
     base = (2.0 * math.pi * step) / float(_MEDIA_EQ_CYCLE)
-    angles = (
-        base - 0.30,
-        base + 1.57,
-        2.0 * base - 0.80,
+    specs = (
+        (base - 0.65, 2.0 * base + 0.40, 0.62),
+        (base + 0.85, 2.0 * base - 0.50, 0.88),
+        (base + 2.10, 2.0 * base + 1.15, 1.00),
+        (base + 0.30, 2.0 * base - 1.35, 0.85),
+        (base - 1.40, 2.0 * base + 0.90, 0.60),
     )
-    return tuple(max(4, min(11, int(round(4.0 + 7.0 * (0.5 + 0.5 * math.sin(a)))))) for a in angles)
+    out = []
+    for a1, a2, env in specs:
+        v = 0.62 * (0.5 + 0.5 * math.sin(a1)) + 0.38 * (0.5 + 0.5 * math.sin(a2))
+        bh = int(round(3.0 + 10.0 * env * v))
+        out.append(max(3, min(13, bh)))
+    return tuple(out)
 
 
 def _draw_media_eq_layer(h, cy, scale, phase, col_hex):
-    """Render 3 supersampled 2px-wide equalizer bars (2px gap, 10px total width)."""
+    """Render 5 supersampled center-mirrored Apple-style audio wave bars (14px wide)."""
     bar_w = 2
-    gap_w = 2
-    total_w = bar_w * 3 + gap_w * 2  # 10 logical px
+    gap_w = 1
+    n_bars = 5
+    total_w = bar_w * n_bars + gap_w * (n_bars - 1)  # 14 logical px
     layer = Image.new("RGBA", (total_w * scale, h * scale), (0, 0, 0, 0))
     od = ImageDraw.Draw(layer)
-    col_rgba = (*hex_to_rgb(col_hex), 255)
-    y_bot = min(h - 3, cy + 5) * scale
+    r, g, b = hex_to_rgb(col_hex)
+    alphas = (175, 225, 255, 225, 175)
     rad = max(1, (bar_w * scale) // 2)
+    cy_s = cy * scale
     heights = _calc_media_eq_heights(phase)
     for idx, bh in enumerate(heights):
         bx0 = idx * (bar_w + gap_w) * scale
         bx1 = bx0 + bar_w * scale - 1
-        by0 = max(2 * scale, y_bot - bh * scale)
-        od.rounded_rectangle((bx0, by0, bx1, y_bot), radius=rad, fill=col_rgba)
+        half_h = max(scale, int(round((bh * scale) / 2.0)))
+        by0 = max(2 * scale, cy_s - half_h)
+        by1 = min((h - 2) * scale - 1, cy_s + half_h)
+        od.rounded_rectangle((bx0, by0, bx1, by1), radius=rad, fill=(r, g, b, alphas[idx]))
     return layer.resize((total_w, h), Image.Resampling.BICUBIC), total_w
+
+
+_MEDIA_WAVE_CACHE = OrderedDict()
+_MEDIA_WAVE_CACHE_MAX = 96
+
+
+def get_media_wave_photo(w, h, phase, playing, paused, bg_hex, col_hex):
+    """Render a 4x supersampled smooth fluid dual-layer sine audio wave."""
+    w = max(48, int(w))
+    h = max(16, int(h))
+    step = int(phase) % _MEDIA_EQ_CYCLE if playing else 0
+    mode = "play" if playing else ("pause" if paused else "idle")
+    key = (w, h, step, mode, bg_hex, col_hex)
+    cached = _MEDIA_WAVE_CACHE.get(key)
+    if cached is not None:
+        _MEDIA_WAVE_CACHE.move_to_end(key)
+        return cached
+
+    scale = 4
+    sw, sh = w * scale, h * scale
+    bg_rgb = hex_to_rgb(bg_hex)
+    r, g, b = hex_to_rgb(col_hex)
+
+    base = Image.new("RGBA", (sw, sh), (*bg_rgb, 255))
+    layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    od = ImageDraw.Draw(layer)
+
+    cy = sh / 2.0
+    max_amp = max(2.0 * scale, sh * 0.37)
+    ph = (2.0 * math.pi * step) / float(_MEDIA_EQ_CYCLE)
+    n_pts = max(48, min(96, w // 3))
+
+    def _build_ribbon(freq1, freq2, ph_off, amp_scale):
+        top_pts = []
+        bot_pts = []
+        for i in range(n_pts + 1):
+            t = i / float(n_pts)
+            x = t * (sw - 1)
+            u = t * 2.0 - 1.0
+            # Smooth Hann-like cosine edge taper so wave melts seamlessly into both edges
+            taper = math.pow(math.sin(math.pi * t), 1.65)
+            if playing:
+                w1 = math.sin(t * freq1 * math.pi + ph + ph_off)
+                w2 = 0.45 * math.sin(t * freq2 * math.pi - 2.0 * ph + ph_off * 0.7)
+                y_off = (w1 + w2) / 1.45 * max_amp * amp_scale * taper
+                thick = (1.6 + 2.6 * abs(w1) * taper) * scale * amp_scale
+            elif paused:
+                y_off = math.sin(t * 2.5 * math.pi) * (max_amp * 0.22 * amp_scale) * taper
+                thick = 1.4 * scale * amp_scale
+            else:
+                y_off = 0.0
+                thick = 1.0 * scale
+            top_pts.append((x, cy + y_off - thick))
+            bot_pts.append((x, cy + y_off + thick))
+        return top_pts + list(reversed(bot_pts))
+
+    if playing:
+        # Soft translucent ambient ribbon behind
+        poly_bg = _build_ribbon(3.2, 5.4, 1.35, 1.05)
+        od.polygon(poly_bg, fill=(r, g, b, 64))
+        # Mid harmonic ribbon
+        poly_mid = _build_ribbon(4.4, 7.0, 2.55, 0.78)
+        od.polygon(poly_mid, fill=(r, g, b, 118))
+        # Primary smooth fluid ribbon
+        poly_fg = _build_ribbon(3.8, 6.2, 0.0, 0.92)
+        od.polygon(poly_fg, fill=(r, g, b, 232))
+    elif paused:
+        poly_p = _build_ribbon(2.5, 4.0, 0.0, 0.85)
+        od.polygon(poly_p, fill=(r, g, b, 150))
+    else:
+        poly_i = _build_ribbon(2.0, 3.0, 0.0, 0.6)
+        od.polygon(poly_i, fill=(r, g, b, 95))
+
+    comp = Image.alpha_composite(base, layer).convert("RGB")
+    img = comp.resize((w, h), Image.Resampling.LANCZOS)
+    ph_img = ImageTk.PhotoImage(img)
+    _MEDIA_WAVE_CACHE[key] = ph_img
+    while len(_MEDIA_WAVE_CACHE) > _MEDIA_WAVE_CACHE_MAX:
+        _MEDIA_WAVE_CACHE.popitem(last=False)
+    return ph_img
+
+
+_QUEUE_THUMB_CACHE = OrderedDict()
+_QUEUE_THUMB_CACHE_MAX = 96
+
+
+def get_queue_thumb_photo(img_bytes, cache_key, w, h, radius, parent_bg, inner_bg):
+    """Render a supersampled rounded thumbnail for UP NEXT / SUGGESTIONS rows."""
+    w = max(20, int(w))
+    h = max(20, int(h))
+    r = max(2, min(int(radius), w // 2, h // 2))
+    has_bytes = bool(img_bytes)
+    key = (str(cache_key or ""), has_bytes, w, h, r, parent_bg, inner_bg)
+    cached = _QUEUE_THUMB_CACHE.get(key)
+    if cached is not None:
+        _QUEUE_THUMB_CACHE.move_to_end(key)
+        return cached
+
+    scale = 2
+    sw, sh, sr = w * scale, h * scale, r * scale
+    bg_rgb = hex_to_rgb(parent_bg)
+    in_rgb = hex_to_rgb(inner_bg)
+
+    canvas = Image.new("RGBA", (sw, sh), (*bg_rgb, 255))
+    mask = Image.new("L", (sw, sh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, sw - 1, sh - 1), radius=sr, fill=255)
+
+    thumb_rgba = None
+    if img_bytes:
+        try:
+            src = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+            iw, ih = src.size
+            if iw > 0 and ih > 0:
+                target_ratio = sw / float(sh)
+                src_ratio = iw / float(ih)
+                if src_ratio > target_ratio:
+                    new_w = max(1, int(round(ih * target_ratio)))
+                    x0 = (iw - new_w) // 2
+                    src = src.crop((x0, 0, x0 + new_w, ih))
+                else:
+                    new_h = max(1, int(round(iw / target_ratio)))
+                    y0 = (ih - new_h) // 2
+                    src = src.crop((0, y0, iw, y0 + new_h))
+                thumb_rgba = src.resize((sw, sh), Image.Resampling.LANCZOS)
+        except Exception:
+            thumb_rgba = None
+
+    if thumb_rgba is None:
+        thumb_rgba = Image.new("RGBA", (sw, sh), (*in_rgb, 255))
+        d = ImageDraw.Draw(thumb_rgba)
+        # Subtle smoothed play triangle placeholder
+        cx, cy = sw * 0.52, sh * 0.5
+        s = min(sw, sh) * 0.22
+        d.polygon(
+            [(cx - s * 0.7, cy - s), (cx - s * 0.7, cy + s), (cx + s, cy)],
+            fill=(min(255, in_rgb[0] + 55), min(255, in_rgb[1] + 58), min(255, in_rgb[2] + 68), 220),
+        )
+
+    canvas.paste(thumb_rgba, (0, 0), mask)
+    out = canvas.convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
+    ph = ImageTk.PhotoImage(out)
+    _QUEUE_THUMB_CACHE[key] = ph
+    while len(_QUEUE_THUMB_CACHE) > _QUEUE_THUMB_CACHE_MAX:
+        _QUEUE_THUMB_CACHE.popitem(last=False)
+    return ph
 
 
 def render_nochi_bar_rgba(
@@ -1424,6 +1581,56 @@ def get_claude_logo_photo(size=14, bg_hex="#0c0c10", fg_hex="#d97757"):
     return ph
 
 
+def get_opencode_logo_photo(size=14, bg_hex="#0c0c10", fg_hex="#f5f5f7"):
+    """Render cached, 4x-supersampled geometric OpenCode nested-square mark onto bg_hex."""
+    size = max(1, int(size))
+    fg_resolved = fg_hex or "#f5f5f7"
+    key = (size, bg_hex, fg_resolved)
+    ph = _OPENCODE_LOGO_CACHE.get(key)
+    if ph is not None:
+        return ph
+
+    scale = 4
+    ss = size * scale
+    fg_rgb = hex_to_rgb(fg_resolved)
+    fg_rgba = (*fg_rgb, 255)
+    core_rgba = (*fg_rgb, 140)
+
+    fg_layer = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(fg_layer)
+
+    pad = max(2, int(round(ss * 0.11)))
+    stroke = max(3, int(round(ss * 0.135)))
+    outer_r = max(2, int(round(ss * 0.12)))
+    draw.rounded_rectangle(
+        (pad, pad, ss - 1 - pad, ss - 1 - pad),
+        radius=outer_r,
+        outline=fg_rgba,
+        width=stroke,
+    )
+
+    inner_x = pad + stroke + max(2, int(round(ss * 0.08)))
+    inner_top = pad + stroke + max(3, int(round(ss * 0.16)))
+    inner_bot = ss - 1 - pad - stroke - max(1, int(round(ss * 0.06)))
+    inner_r = max(1, int(round(ss * 0.05)))
+    if inner_x < (ss - 1 - inner_x) and inner_top < inner_bot:
+        draw.rounded_rectangle(
+            (inner_x, inner_top, ss - 1 - inner_x, inner_bot),
+            radius=inner_r,
+            fill=core_rgba,
+        )
+
+    bg_rgba = Image.new("RGBA", (ss, ss), (*hex_to_rgb(bg_hex), 255))
+    comp = Image.alpha_composite(bg_rgba, fg_layer).convert("RGB")
+    img = comp.resize((size, size), Image.Resampling.BICUBIC)
+
+    ph = ImageTk.PhotoImage(img)
+    if len(_OPENCODE_LOGO_CACHE) > 128:
+        _OPENCODE_LOGO_CACHE.clear()
+    _OPENCODE_LOGO_CACHE[key] = ph
+    return ph
+
+
 def _render_album_placeholder_rgba(size, inner_bg, border_hex):
     """Render a 4x-supersampled minimalist vinyl disc placeholder on inner_bg."""
     scale = 4
@@ -1582,10 +1789,28 @@ def _draw_arc_with_caps(draw, cx, cy, radius, start_deg, end_deg, stroke, fill_r
         draw.ellipse((ex - cap_r, ey - cap_r, ex + cap_r, ey + cap_r), fill=fill_rgba)
 
 
+_MATERIAL_SYMBOL_MASKS = {
+    "prev": "skip_previous.png",
+    "next": "skip_next.png",
+    "play": "play_arrow.png",
+    "pause": "pause.png",
+    "music_note": "music_note.png",
+    "settings": "settings.png",
+    "up": "keyboard_arrow_up.png",
+    "down": "keyboard_arrow_down.png",
+    "left": "keyboard_arrow_left.png",
+    "right": "keyboard_arrow_right.png",
+    "upload": "arrow_upward.png",
+    "download": "arrow_downward.png",
+    "power": "power_settings_new.png",
+}
+_MATERIAL_SYMBOLS_DIR = os.path.join(os.path.dirname(__file__), "assets", "material-symbols")
+
+
 def get_media_glyph_photo(kind, size, fg_hex, bg_hex):
     """
-    Render cached, 4x-supersampled pure-vector multimedia glyphs onto bg_hex.
-    Supported kinds: prev, next, play, pause, vol, mute, media.
+    Render cached, 4x-supersampled multimedia glyphs onto bg_hex.
+    Material Symbols kinds plus the existing vol, mute, and media indicators.
     """
     k = str(kind or "media").strip().lower()
     size = max(1, int(size))
@@ -1602,61 +1827,10 @@ def get_media_glyph_photo(kind, size, fg_hex, bg_hex):
     layer = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
 
-    if k == "prev":
-        rad = max(1, int(round(0.04 * s)))
-        draw.rounded_rectangle(
-            (0.16 * s, 0.20 * s, 0.29 * s, 0.80 * s),
-            radius=rad,
-            fill=fg_rgba,
-        )
-        draw.polygon(
-            [
-                (0.32 * s, 0.50 * s),
-                (0.83 * s, 0.20 * s),
-                (0.83 * s, 0.80 * s),
-            ],
-            fill=fg_rgba,
-        )
-    elif k == "next":
-        rad = max(1, int(round(0.04 * s)))
-        draw.polygon(
-            [
-                (0.17 * s, 0.20 * s),
-                (0.68 * s, 0.50 * s),
-                (0.17 * s, 0.80 * s),
-            ],
-            fill=fg_rgba,
-        )
-        draw.rounded_rectangle(
-            (0.71 * s, 0.20 * s, 0.84 * s, 0.80 * s),
-            radius=rad,
-            fill=fg_rgba,
-        )
-    elif k == "play":
-        # Optically centered right-pointing triangle (+1 logical px shift right)
-        shift = min(float(scale), 0.08 * s)
-        x0 = 0.23 * s + shift
-        x1 = min(0.89 * s, x0 + 0.54 * s)
-        draw.polygon(
-            [
-                (x0, 0.17 * s),
-                (x1, 0.50 * s),
-                (x0, 0.83 * s),
-            ],
-            fill=fg_rgba,
-        )
-    elif k == "pause":
-        rad = max(1, int(round(0.055 * s)))
-        draw.rounded_rectangle(
-            (0.22 * s, 0.18 * s, 0.42 * s, 0.82 * s),
-            radius=rad,
-            fill=fg_rgba,
-        )
-        draw.rounded_rectangle(
-            (0.58 * s, 0.18 * s, 0.78 * s, 0.82 * s),
-            radius=rad,
-            fill=fg_rgba,
-        )
+    if k in _MATERIAL_SYMBOL_MASKS:
+        with Image.open(os.path.join(_MATERIAL_SYMBOLS_DIR, _MATERIAL_SYMBOL_MASKS[k])) as mask:
+            layer = Image.new("RGBA", (ss, ss), fg_rgba)
+            layer.putalpha(mask.resize((ss, ss), Image.Resampling.LANCZOS))
     elif k in ("vol", "mute"):
         # Shared speaker silhouette so vol <-> mute toggle never shifts position
         speaker_poly = [

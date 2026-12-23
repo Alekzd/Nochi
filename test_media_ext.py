@@ -112,6 +112,79 @@ def test_bridge_server_lifecycle():
         assert state.get("can_seek") is True, f"Expected can_seek=True, got {state.get('can_seek')!r}"
         queue = state.get("queue")
         assert isinstance(queue, list) and len(queue) == 3, f"Expected 3 queue items, got {queue!r}"
+
+        youtube = {
+            "source": "youtube", "duration_sec": 218, "position_sec": 126,
+            "queue": [{"index": 0, "title": "First", "duration_sec": 34365}],
+            "suggestions": [{"index": 1, "title": "Second", "duration_sec": 76425}],
+        }
+        for protocol in (None, 2):
+            payload = dict(youtube, protocol_version=protocol)
+            if protocol == 2:
+                payload["queue"] = [
+                    {"index": 0, "title": "First", "duration_sec": 572},
+                    {"index": 2, "title": "Long video", "duration_sec": 3932},
+                ]
+                payload["suggestions"] = [{"index": 1, "title": "Second", "duration_sec": 264}]
+            status, _, _ = _http_request(
+                port, "POST", "/state", body=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": "https://www.youtube.com"},
+            )
+            assert status == 200
+            matched = server.get_fresh_state()
+            assert (matched["position_sec"], matched["duration_sec"]) == (126, 218)
+            assert matched["update_required"] == (protocol is None)
+            durations = [row["duration_sec"] for row in matched["queue"] + matched["suggestions"]]
+            assert durations == ([0, 0] if protocol is None else [572, 3932, 264])
+
+        # 5. Spotify Desktop (Spicetify xpui.app.spotify.com) CORS + Up Next + Suggestions
+        sp_origin = "https://xpui.app.spotify.com"
+        status_sp_opt, hdrs_sp_opt, _ = _http_request(
+            port, "OPTIONS", "/state",
+            headers={"Origin": sp_origin, "Access-Control-Request-Method": "POST"},
+        )
+        assert status_sp_opt in (200, 204), f"OPTIONS Spotify expected 200/204, got {status_sp_opt}"
+        assert hdrs_sp_opt.get("access-control-allow-origin") == sp_origin
+        sp_payload = {
+            "source": "spotify",
+            "client_id": "spicetify-test",
+            "title": "Dance Now (feat. Kenny Mason)",
+            "artist": "JID",
+            "status": "playing",
+            "position_sec": 12.5,
+            "duration_sec": 228.0,
+            "can_seek": True,
+            "queue": [
+                {
+                    "index": 0,
+                    "title": "151 Rum",
+                    "artist": "JID",
+                    "duration_sec": 157.0,
+                    "thumbnail": "https://i.scdn.co/image/ab67616d0000b273test",
+                    "url": "https://open.spotify.com/track/151rumtest",
+                }
+            ],
+            "suggestions": [
+                {
+                    "index": 1,
+                    "title": "Surround Sound",
+                    "artist": "JID",
+                    "duration_sec": 229.0,
+                    "thumbnail": "https://i.scdn.co/image/ab67616d0000b273test2",
+                    "url": "https://open.spotify.com/track/surroundtest",
+                }
+            ],
+        }
+        status_sp, _, _ = _http_request(
+            port, "POST", "/state",
+            body=json.dumps(sp_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": sp_origin},
+        )
+        assert status_sp == 200, f"POST Spotify expected 200, got {status_sp}"
+        sp_state = server.get_fresh_state(title="Dance Now (feat. Kenny Mason)")
+        assert sp_state is not None and sp_state["source"] == "spotify"
+        assert len(sp_state["queue"]) == 1 and sp_state["queue"][0]["title"] == "151 Rum"
+        assert len(sp_state["suggestions"]) == 1 and sp_state["suggestions"][0]["title"] == "Surround Sound"
     finally:
         server.stop()
 
@@ -148,6 +221,26 @@ def test_bridge_command_roundtrip():
         assert resp_data2.get("commands") == [], (
             f"Expected empty commands on second POST, got {resp_data2.get('commands')!r}"
         )
+
+        def post_tab(client, title, **extra):
+            payload = dict(_sample_soundcloud_payload(), client_id=client, title=title, **extra)
+            status, _, raw = _http_request(
+                port, "POST", "/state", body=json.dumps(payload).encode("utf-8"), headers=headers,
+            )
+            assert status == 200
+            return json.loads(raw)["commands"]
+
+        suggested = [{"index": 3, "title": "Suggested track", "duration_sec": 155}]
+        post_tab("tab-a", "Playing track", suggestions=suggested)
+        post_tab("tab-b", "Different track")
+        matched = server.get_fresh_state(title="Playing track")
+        assert matched["client_id"] == "tab-a"
+        assert matched["suggestions"][0]["duration_sec"] == 155 and len(matched["queue"]) == 3
+        assert server.get_fresh_state(title="Missing track") is None
+        cmd = {"type": "play_queue_index", "index": 3, "client_id": "tab-a"}
+        assert server.enqueue_command(cmd)
+        assert post_tab("tab-b", "Different track") == []
+        assert post_tab("tab-a", "Playing track") == [cmd]
     finally:
         server.stop()
 

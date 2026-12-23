@@ -1,0 +1,61 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6.0.0"
+
+      - name: Run media bridge unit tests
+        run: python test_media_ext.py
+
+      - name: Generate icon and build standalone Nochi.exe
+        shell: pwsh
+        run: |
+          python -c "import os, nochi_ui; nochi_ui.ensure_app_icon(os.path.abspath('nochi.ico'))"
+          python -m PyInstaller --onefile --windowed --clean `
+            --icon=nochi.ico --name=Nochi `
+            --hidden-import=pystray._win32 `
+            --hidden-import=PIL._tkinter_finder `
+            --hidden-import=nochi_media_ext `
+            --hidden-import=winrt.windows.media.control `
+            --hidden-import=winrt.windows.storage.streams `
+            --hidden-import=winrt.windows.foundation `
+            --hidden-import=winrt.windows.foundation.collections `
+            --add-data "assets\material-symbols;assets\material-symbols" `
+            --add-data "browser_bridge;browser_bridge" `
+            --add-data "spicetify_bridge;spicetify_bridge" `
+            nochi.pyw
+          if (-not (Test-Path "dist\Nochi.exe")) { throw "dist\Nochi.exe was not created" }
+          $hash = (Get-FileHash "dist\Nochi.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  Nochi.exe" | Set-Content -Path "dist\Nochi.exe.sha256" -Encoding ascii
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Nochi.exe
+            dist/Nochi.exe.sha256

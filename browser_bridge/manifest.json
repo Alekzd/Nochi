@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Nochi Media Bridge",
   "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyltR5uKcnBTBt0QzAgQ7HIUImdVKSniEVTPJFmFBZHSffkwL8WZDUtglK9GK83Wrkwlu3zL8OrJ1/2lzJapcFRN1y3Gx8VcjocxUpJ9JfQfpwXkRAgQFPMyHdkA5L6KC2RBI2wjAAlfqrXZYoFfH4euvSxKyrPEYoD6gS2dKCFC7ThIF8RzEUE3fykwg4Yk644EmXlxdWPCJ4PmTvFy02fbGGmSfDyfgvkLsrPgJwdBNq6NApgacrW9zehzr73y3J5ikqyfl9AjoDPZyLGxCqSje+GnKfqX/2y94TEL5i3NbLTuoYLOrZOGP3GqAjg/ZlxHts7NmWESqs+kKXk6MMQIDAQAB",
   "description": "Bridge web media playback state, timeline, and queue to Nochi.",
   "browser_specific_settings": {
     "gecko": {

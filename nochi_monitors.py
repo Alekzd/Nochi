@@ -40,12 +40,14 @@ T3_USERDATA_DIR = os.path.expanduser(r"~/.t3/userdata")
 T3_PROVIDERS_DIR = os.path.join(T3_USERDATA_DIR, "providers")
 T3_STATE_DB = os.path.join(T3_USERDATA_DIR, "statev2.sqlite")
 CODEX_AUTH_FILE = os.path.expanduser(r"~/.codex/auth.json")
+OPENCODE_DB_FILE = os.path.expanduser(r"~/.local/share/opencode/opencode.db")
 
 _DEFAULT_GEMINI_DIR = GEMINI_DIR
 _DEFAULT_SLOTS_FILE = SLOTS_FILE
 _DEFAULT_VAULT_DIR = VAULT_DIR
 _DEFAULT_T3_PROVIDERS_DIR = T3_PROVIDERS_DIR
 _DEFAULT_CODEX_AUTH_FILE = CODEX_AUTH_FILE
+_DEFAULT_OPENCODE_DB_FILE = OPENCODE_DB_FILE
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -99,6 +101,10 @@ _CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 _CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 _CODEX_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
 _CODEX_DEFAULT_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+_OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
+_OPENCODE_DEFAULT_CONSOLE = "https://opencode.ai/console"
+_OPENCODE_UA = "opencode/2.5.1"
+_OPENCODE_RATE_LIMIT_WINDOW_MS = 6 * 3600 * 1000
 
 # ---------------------------------------------------------------------------
 # Win32 Structures (64-bit safe)
@@ -399,20 +405,287 @@ def short_model_name(m: str) -> str:
     return s.split("-")[-1][:8]
 
 
+_PASS_WORDS = {
+    3: (
+        "air", "arc", "ash", "bay", "bee", "box", "cub", "dew", "dot", "elm",
+        "fin", "fir", "fix", "flo", "fog", "fox", "gem", "hex", "hub", "ice",
+        "ink", "ivy", "jam", "jet", "joy", "key", "kit", "koi", "lab", "lap",
+        "log", "map", "mix", "oak", "orb", "ore", "owl", "pad", "paw", "pea",
+        "pin", "pod", "pop", "ray", "red", "rim", "rio", "run", "rye", "sea",
+        "sky", "sun", "tag", "tap", "tea", "top", "van", "vox", "way", "zen",
+    ),
+    4: (
+        "arch", "aura", "bark", "beam", "bell", "bird", "blue", "bolt", "bond", "book",
+        "calm", "camp", "cape", "cave", "chip", "clay", "clip", "code", "coin", "cold",
+        "cool", "core", "cove", "crag", "crow", "cube", "cyan", "dale", "dart", "dash",
+        "dawn", "deep", "deer", "dock", "dome", "dove", "drop", "drum", "dune", "dusk",
+        "echo", "edge", "fern", "fire", "fish", "flag", "flax", "flip", "flop", "flow",
+        "flux", "foam", "fold", "folk", "ford", "fork", "fort", "frog", "fuel", "gale",
+        "gate", "gear", "glow", "gold", "grid", "grit", "gulf", "gust", "halo", "hare",
+        "harp", "hawk", "haze", "helm", "herb", "hill", "hive", "home", "hook", "horn",
+        "icon", "iris", "iron", "isle", "jade", "jazz", "jolt", "jump", "keel", "kelp",
+        "kite", "knot", "lake", "lamp", "lane", "lark", "lava", "leaf", "leap", "lens",
+        "lily", "lime", "line", "link", "lion", "lock", "loft", "loom", "loop", "lush",
+        "lynx", "mace", "mark", "mars", "mask", "mast", "maze", "mead", "mesa", "mesh",
+        "mile", "mill", "mind", "mine", "mint", "mist", "mode", "moon", "moor", "moss",
+        "moth", "navy", "neon", "nest", "node", "noon", "nova", "oath", "onyx", "opal",
+        "orca", "palm", "park", "path", "peak", "pear", "pier", "pike", "pine", "pink",
+        "plum", "plus", "pond", "port", "puff", "puma", "quay", "rain", "reed", "reef",
+        "rift", "ring", "road", "rock", "root", "rope", "rose", "ruby", "rune", "rush",
+        "sage", "sail", "salt", "sand", "seal", "seed", "silk", "silo", "snow", "soar",
+        "solo", "song", "spar", "spin", "star", "stem", "step", "surf", "swan", "sync",
+        "tail", "teal", "tern", "tide", "tile", "time", "tone", "tree", "trek", "twig",
+        "vale", "vane", "vast", "veil", "vent", "vine", "void", "volt", "wade", "wake",
+        "walk", "wall", "wand", "ward", "warm", "warp", "wave", "weir", "well", "west",
+        "wick", "wild", "wind", "wing", "wink", "wire", "wise", "wish", "wisp", "wolf",
+        "wood", "wool", "word", "work", "wren", "yard", "yarn", "year", "zeal", "zero",
+        "zest", "zinc", "zone", "zoom",
+    ),
+    5: (
+        "acorn", "agate", "alder", "amber", "anvil", "apple", "arbor", "arrow", "aspen", "atlas",
+        "badge", "basil", "beach", "berry", "birch", "bison", "blade", "blaze", "blink", "bloom",
+        "bluff", "board", "bough", "braid", "brand", "brass", "brave", "bread", "brick", "brine",
+        "brink", "brisk", "broad", "brook", "brush", "cabin", "cable", "cacao", "cairn", "camel",
+        "canal", "candy", "canoe", "cargo", "cedar", "chain", "chalk", "champ", "charm", "chart",
+        "chase", "check", "chess", "chest", "chili", "chime", "chord", "cider", "civic", "clamp",
+        "clasp", "clear", "cleft", "click", "cliff", "climb", "cloak", "clock", "cloud", "clove",
+        "coach", "coast", "cobra", "cocoa", "comet", "conch", "coral", "couch", "court", "cover",
+        "craft", "crane", "crate", "creek", "crest", "crisp", "cross", "crowd", "crown", "crumb",
+        "crush", "crust", "cubic", "curry", "curve", "cycle", "daisy", "dance", "delta", "denim",
+        "depot", "depth", "derby", "dingo", "disco", "diver", "dodge", "draft", "drake", "drama",
+        "drape", "dream", "drift", "drill", "drive", "drone", "eagle", "earth", "easel", "ebony",
+        "egret", "elder", "elite", "ember", "epoch", "equip", "ether", "evoke", "exact", "excel",
+        "fable", "facet", "fairy", "faith", "fancy", "feast", "ferry", "fetch", "fiber", "field",
+        "fiery", "final", "finch", "first", "fjord", "flair", "flake", "flame", "flank", "flare",
+        "flash", "flask", "fleet", "flick", "flint", "float", "flock", "floor", "flora", "floss",
+        "flour", "fluke", "flume", "flush", "flute", "focal", "focus", "foggy", "folio", "force",
+        "forge", "forte", "forum", "found", "fount", "foyer", "frame", "frank", "fresh", "frill",
+        "frisk", "frond", "front", "frost", "fruit", "fudge", "gamma", "gauge", "gavel", "gecko",
+        "genie", "genre", "ghost", "giant", "glade", "glare", "glass", "glaze", "gleam", "glide",
+        "glint", "globe", "glory", "gloss", "glove", "glyph", "gnome", "goose", "gorge", "gourd",
+        "grace", "grade", "graft", "grain", "grand", "grant", "grape", "graph", "grasp", "grass",
+        "grate", "graze", "great", "green", "greet", "grill", "grind", "groom", "group", "grout",
+        "grove", "growl", "guard", "guava", "guide", "guild", "gulch", "gully", "guppy", "gusto",
+        "habit", "haiku", "handy", "happy", "hardy", "hatch", "haven", "hazel", "heart", "heath",
+        "hedge", "helix", "heron", "hilly", "hinge", "hippo", "hitch", "hoard", "hobby", "hoist",
+        "holly", "honey", "honor", "horse", "hotel", "hound", "house", "hover", "humid", "humor",
+        "husky", "hutch", "hydro", "hyper", "icing", "ideal", "idiom", "igloo", "image", "index",
+        "ingot", "inlay", "inlet", "inner", "input", "intro", "ionic", "islet", "ivory", "jaunt",
+        "jazzy", "jelly", "jetty", "jewel", "jiffy", "joint", "joist", "jolly", "joust", "judge",
+        "juice", "juicy", "jumbo", "kappa", "karma", "kayak", "kebab", "khaki", "kiosk", "kitty",
+        "knack", "knead", "knoll", "koala", "krill", "label", "ladle", "lager", "lance", "lapel",
+        "large", "lasso", "latch", "lathe", "latte", "laugh", "layer", "leafy", "learn", "lease",
+        "leash", "ledge", "lemon", "lemur", "level", "lever", "light", "lilac", "limit", "linen",
+        "liner", "llama", "lobby", "local", "locus", "lodge", "lofty", "logic", "login", "lorry",
+        "loyal", "lucid", "lucky", "lumen", "lunar", "lunch", "lyric", "macaw", "macro", "magic",
+        "magma", "maize", "major", "maker", "mambo", "mango", "manor", "maple", "march", "marsh",
+        "mason", "match", "mauve", "maxim", "mayor", "medal", "media", "melon", "mercy", "merge",
+        "merit", "merry", "metal", "meter", "metro", "micro", "midge", "midst", "might", "milky",
+        "mimic", "miner", "minty", "mirth", "mocha", "modal", "model", "modem", "mogul", "moist",
+        "molar", "money", "month", "moose", "moral", "morph", "mossy", "motel", "motif", "motor",
+        "motto", "mound", "mount", "mouse", "mover", "movie", "mower", "mulch", "mural", "music",
+        "nadir", "naval", "nerve", "niche", "night", "ninja", "noble", "noise", "nomad", "north",
+        "notch", "novel", "nudge", "nylon", "oaken", "ocean", "octal", "octet", "offer", "olive",
+        "ombre", "omega", "onion", "onset", "opera", "optic", "orbit", "order", "organ", "otter",
+        "ounce", "outer", "owner", "oxide", "ozone", "paint", "panel", "pansy", "paper", "parka",
+        "parse", "party", "pasta", "paste", "patch", "patio", "pause", "peace", "peach", "pearl",
+        "pecan", "pedal", "penny", "perch", "perky", "pesto", "petal", "phase", "phone", "photo",
+        "piano", "piece", "pilot", "pinch", "piney", "pinto", "piper", "pitch", "pivot", "pixel",
+        "pixie", "pizza", "place", "plaid", "plain", "plane", "plank", "plant", "plate", "plaza",
+        "pleat", "pluck", "plumb", "plume", "plump", "plush", "point", "poise", "polar", "polka",
+        "poppy", "porch", "pouch", "pound", "power", "prawn", "press", "price", "pride", "prime",
+        "print", "prior", "prism", "prize", "probe", "prong", "proof", "prose", "proud", "prove",
+        "prowl", "proxy", "prune", "pulse", "punch", "pupil", "puppy", "puree", "purse", "quail",
+        "quake", "quark", "quart", "queen", "query", "quest", "queue", "quick", "quiet", "quill",
+        "quilt", "quirk", "quota", "quote", "racer", "radar", "radio", "rainy", "raise", "rally",
+        "ramen", "ranch", "range", "rapid", "ratio", "raven", "rayon", "razor", "reach", "react",
+        "ready", "realm", "rebar", "rebel", "recap", "recur", "reedy", "refer", "refit", "regal",
+        "reign", "relax", "relay", "relic", "renew", "repay", "reply", "rerun", "reset", "resin",
+        "retro", "retry", "reuse", "revel", "rhino", "rhyme", "rider", "ridge", "right", "rigid",
+        "rinse", "ripen", "riser", "rival", "river", "rivet", "roast", "robin", "robot", "rocky",
+        "rodeo", "rogue", "roomy", "roost", "rotor", "rouge", "rough", "round", "route", "rover",
+        "rower", "royal", "rugby", "ruler", "rumba", "rural", "rusty", "saint", "salad", "salon",
+        "salsa", "salty", "salve", "sandy", "satin", "sauce", "sauna", "savor", "savvy", "scale",
+        "scalp", "scamp", "scarf", "scene", "scent", "scone", "scoop", "scope", "score", "scout",
+        "scrap", "scree", "scrub", "scrum", "scuba", "sedan", "segue", "seize", "sense", "sepia",
+        "serif", "serve", "setup", "seven", "shack", "shade", "shady", "shaft", "shake", "shale",
+        "shape", "shard", "share", "shark", "sharp", "shawl", "shear", "sheen", "sheep", "sheer",
+        "sheet", "shelf", "shell", "shift", "shine", "shiny", "shire", "shirt", "shoal", "shock",
+        "shore", "short", "shout", "shrub", "shrug", "siege", "sieve", "sight", "sigma", "silky",
+        "siren", "sixth", "sixty", "skate", "skier", "skiff", "skill", "skirt", "slack", "slant",
+        "slash", "slate", "sleek", "sleep", "sleet", "slice", "slick", "slide", "sling", "sloop",
+        "slope", "small", "smart", "smash", "smile", "smith", "smoke", "smoky", "snack", "snail",
+        "snake", "snare", "sneak", "sniff", "snipe", "snowy", "soapy", "sober", "solar", "solid",
+        "solve", "sonar", "sonic", "sound", "south", "space", "spade", "spare", "spark", "spawn",
+        "speak", "spear", "speck", "speed", "spell", "spend", "spice", "spicy", "spike", "spill",
+        "spine", "spire", "split", "spoke", "spool", "spoon", "spore", "sport", "spout", "spray",
+        "spree", "sprig", "squad", "stack", "staff", "stage", "stair", "stake", "stalk", "stall",
+        "stamp", "stand", "stare", "stark", "start", "stash", "state", "stave", "stead", "steak",
+        "steam", "steed", "steel", "steep", "steer", "stein", "stern", "stick", "stiff", "still",
+        "stilt", "sting", "stock", "stoic", "stoke", "stomp", "stone", "stony", "stool", "stoop",
+        "store", "stork", "storm", "story", "stout", "stove", "strap", "straw", "stray", "strip",
+        "strut", "study", "stuff", "stump", "stunt", "style", "suave", "sugar", "suite", "sumac",
+        "sunny", "super", "surge", "sushi", "swamp", "swarm", "swath", "sweep", "sweet", "swell",
+        "swift", "swing", "swirl", "swish", "swoop", "sword", "syrup", "tabby", "table", "tacit",
+        "taffy", "tally", "talon", "tango", "tangy", "taper", "tapir", "tarot", "taste", "tasty",
+        "tawny", "teach", "teddy", "tempo", "tenet", "tenor", "tense", "tenth", "tepee", "terra",
+        "terse", "thank", "theme", "theta", "thick", "thing", "think", "third", "thorn", "three",
+        "throb", "throw", "thrum", "thumb", "thump", "thyme", "tiara", "tidal", "tiger", "tight",
+        "tilde", "timer", "titan", "title", "toast", "today", "token", "tonal", "tonic", "tooth",
+        "topaz", "topic", "torch", "torso", "torus", "total", "totem", "touch", "tough", "towel",
+        "tower", "trace", "track", "tract", "trade", "trail", "train", "trait", "trawl", "tread",
+        "treat", "trend", "triad", "trial", "tribe", "trice", "trick", "troop", "trope", "trout",
+        "trove", "truce", "truck", "truly", "trump", "trunk", "truss", "trust", "truth", "tulip",
+        "tulle", "tunic", "turbo", "tutor", "twang", "tweak", "tweed", "tweet", "twice", "twine",
+        "twirl", "twist", "ultra", "umbra", "uncle", "under", "unify", "union", "unite", "unity",
+        "upper", "urban", "usage", "usher", "usual", "utile", "utter", "vague", "valet", "valid",
+        "valor", "value", "valve", "vapor", "vault", "vegan", "venue", "verge", "verse", "verve",
+        "vicar", "video", "vigil", "vigor", "villa", "vinyl", "viola", "viper", "viral", "visit",
+        "visor", "vista", "vital", "vivid", "vixen", "vocal", "vogue", "voice", "voila", "voter",
+        "vouch", "vowel", "wafer", "wager", "wagon", "waist", "waive", "waltz", "watch", "water",
+        "waver", "weave", "wedge", "weigh", "whale", "wharf", "wheat", "wheel", "whiff", "while",
+        "whirl", "whisk", "white", "whole", "whoop", "widen", "wider", "width", "wield", "wince",
+        "winch", "windy", "wiser", "wispy", "witty", "woody", "world", "worth", "woven", "wreak",
+        "wrest", "wring", "wrist", "write", "yacht", "yearn", "yeast", "yield", "young", "youth",
+        "zebra", "zesty", "zonal",
+    ),
+    6: (
+        "almond", "alpine", "anchor", "aurora", "autumn", "bamboo", "banter", "barley", "barrel", "beacon",
+        "beaver", "bistro", "blazer", "breeze", "bridge", "bright", "bronze", "canopy", "canyon", "carbon",
+        "castle", "cavern", "cipher", "citron", "clover", "cobalt", "coffee", "copper", "cosmos", "cotton",
+        "cougar", "cradle", "crater", "crayon", "cypher", "dagger", "desert", "dipole", "dragon", "driver",
+        "dynamo", "empire", "enigma", "falcon", "fennel", "ferret", "fiddle", "filter", "flower", "forest",
+        "fossil", "fusion", "galaxy", "garden", "garnet", "geyser", "ginger", "glider", "gopher", "gravel",
+        "harbor", "helmet", "herbal", "hunter", "icicle", "indigo", "island", "jackal", "jaguar", "jasper",
+        "jigsaw", "jockey", "jungle", "kernel", "kettle", "kindle", "knight", "lagoon", "lancer", "laurel",
+        "ledger", "legend", "linden", "lizard", "magnet", "magpie", "mallow", "marble", "margin", "market",
+        "marmot", "matrix", "meadow", "medley", "mentor", "meteor", "millet", "mirror", "mitten", "monkey",
+        "mosaic", "motion", "muffin", "mullet", "myrtle", "nebula", "nectar", "needle", "nickel", "nimble",
+        "noodle", "nordic", "nutmeg", "ocelot", "octave", "orange", "orchid", "origin", "osprey", "outlet",
+        "oxygen", "paddle", "palace", "palate", "pantry", "parade", "parcel", "parrot", "pastry", "pebble",
+        "pellet", "pencil", "pepper", "petrel", "pewter", "photon", "pickle", "pigeon", "pillar", "pillow",
+        "pirate", "planet", "plasma", "plover", "pocket", "pollen", "poncho", "poplar", "portal", "poster",
+        "potion", "powder", "praise", "proton", "puffin", "pulley", "pumice", "puppet", "purple", "puzzle",
+        "python", "quasar", "quiver", "rabbit", "radish", "rafter", "raisin", "ramble", "ranger", "raptor",
+        "ribbon", "riddle", "ripple", "rocket", "roller", "rubble", "runner", "russet", "saddle", "safari",
+        "salmon", "sample", "sandal", "saturn", "saucer", "scarab", "sconce", "scroll", "season", "sector",
+        "senate", "sensor", "sequel", "serval", "shadow", "shield", "shovel", "shrimp", "signal", "silver",
+        "simple", "singer", "skater", "sketch", "slider", "slogan", "socket", "sodium", "solace", "solder",
+        "sonnet", "sorrel", "source", "sphere", "spider", "spiral", "spirit", "sponge", "sprint", "sprout",
+        "spruce", "square", "squire", "stable", "staple", "starch", "statue", "stitch", "stoker", "strait",
+        "strand", "stream", "street", "stride", "strike", "string", "stripe", "strive", "stroll", "studio",
+        "suburb", "summit", "sundae", "sunset", "supper", "supply", "survey", "switch", "swivel", "symbol",
+        "system", "tablet", "tackle", "tailor", "talent", "tallow", "tandem", "tangle", "target", "tartan",
+        "tassel", "tavern", "teapot", "temple", "tender", "tennis", "tensor", "tether", "thatch", "theory",
+        "thimble", "thistle", "thrive", "throne", "thrush", "ticket", "timber", "tinder", "tinsel", "toggle",
+        "tomato", "topper", "torque", "toucan", "trowel", "tumble", "tundra", "tunnel", "turban", "turkey",
+        "turnip", "turret", "turtle", "tuxedo", "tycoon", "ultima", "umpire", "unison", "upbeat", "uphill",
+        "upland", "uptown", "utopia", "valley", "valour", "vanish", "vector", "velvet", "vendor", "vessel",
+        "violet", "violin", "vortex", "voyage", "waffle", "walker", "wallet", "walnut", "walrus", "wander",
+        "warden", "warmth", "warren", "washer", "weasel", "weaver", "whaler", "whimsy", "wicket", "widget",
+        "willow", "window", "winter", "wizard", "wombat", "wonder", "worker", "wreath", "wrench", "writer",
+        "yellow", "yogurt", "zephyr", "zipper", "zodiac",
+    ),
+    7: (
+        "apricot", "archway", "avocado", "azimuth", "balance", "balloon", "bastion", "bayonet", "bedrock", "beehive",
+        "bermuda", "bicycle", "blossom", "boulder", "bramble", "breaker", "bristle", "buffalo", "builder", "caboose",
+        "calcite", "caliber", "calypso", "canteen", "caption", "caravan", "caribou", "cascade", "catfish", "cavalry",
+        "cayenne", "chariot", "cheetah", "chimney", "circuit", "citadel", "climate", "clipper", "cluster", "coastal",
+        "cobbler", "cockpit", "college", "combine", "comfort", "command", "compass", "concert", "conduit", "conifer",
+        "console", "contour", "coracle", "cordial", "corolla", "corsair", "cottage", "counter", "country", "courage",
+        "courier", "cowbell", "cracker", "crawler", "cricket", "crimson", "crochet", "crouton", "cruiser", "crystal",
+        "culvert", "curious", "current", "curtain", "cushion", "cutlass", "cyclone", "cypress", "dappled", "daytime",
+        "decibel", "default", "delight", "desktop", "diamond", "digital", "diorama", "diploma", "display", "dolphin",
+        "doorman", "drifter", "droplet", "drummer", "dugout", "dynamic", "earring", "eclipse", "edition", "element",
+        "emerald", "emperor", "enchant", "endorse", "enqueue", "episode", "equinox", "essence", "estuary", "evening",
+        "example", "excerpt", "explore", "express", "factory", "fantasy", "faraway", "farming", "fashion", "feather",
+        "feature", "ferrule", "festive", "fiction", "fiddler", "fighter", "figment", "filbert", "firefly", "firefox",
+        "fishery", "fissure", "fixture", "flannel", "flapper", "flasher", "flicker", "flipper", "flotsam", "flutter",
+        "flyleaf", "flyover", "forager", "forever", "formula", "fortify", "fortune", "forward", "foundry", "foxtrot",
+        "fractal", "fragile", "framing", "freckle", "freedom", "freeway", "freight", "freshen", "freshet", "frigate",
+        "frisbee", "fritter", "frosty", "fuchsia", "fulcrum", "fulfill", "furlong", "furnace", "furnish", "further",
+        "gallery", "gallium", "garland", "garment", "garnish", "gaskets", "gateway", "gazelle", "gazette", "gearbox",
+        "gelatin", "general", "generic", "genesis", "genetic", "genomic", "gentle", "genuine", "geodesy", "geology",
+        "gesture", "getaway", "gherkin", "gibbous", "gigabit", "gimmick", "gingham", "ginseng", "giraffe", "girasol",
+        "glacier", "gladden", "glamour", "glimpse", "glisten", "glitter", "glorify", "glowing", "glucose", "gondola",
+        "goshawk", "gourmet", "grackle", "gradual", "grammar", "granary", "granite", "granola", "granule", "graphic",
+        "grapple", "gratify", "grating", "gravity", "grayish", "grazing", "greatly", "gremlin", "griddle", "griffin",
+        "grinder", "gripper", "grizzly", "grommet", "groover", "grouper", "growing", "growler", "gryphon", "guarana",
+        "guarded", "gudgeon", "guiding", "gumdrop", "gumshoe", "gumtree", "gunboat", "gunwale", "gymnast", "gypsum",
+        "habitat", "haddock", "hairpin", "halberd", "halcyon", "halfway", "halibut", "hallway", "halogen", "halyard",
+        "hammock", "hamper", "hamster", "handbag", "handcar", "handful", "handler", "handoff", "handout", "handset",
+        "happily", "harbour", "hardhat", "hardtop", "haricot", "harmony", "harness", "harpist", "harpoon", "harrier",
+        "harvest", "hashtag", "hassock", "hatchet", "hatrack", "haulage", "hawking", "hayloft", "hayride", "haywire",
+        "heading", "headset", "headway", "healing", "healthy", "hearing", "hearten", "heather", "heating", "hectare",
+        "helical", "helipad", "helpful", "hemlock", "heptad", "herald", "herbage", "herding", "hermit", "heroism",
+        "herring", "hexagon", "hexapod", "hibachi", "hickory", "hideout", "highest", "highway", "hillock", "hilltop",
+        "history", "holiday", "hollow", "holster", "homeland", "homspun", "honesty", "horizon", "hosiery", "hostel",
+        "hotcake", "hotline", "hotspot", "housing", "hoverer", "hubcap", "humidor", "humming", "hummock", "hundred",
+        "hustler", "hyacinth", "hyaline", "hydrant", "hydrate", "hydroid", "iceberg", "iceboat", "icepack", "icepick",
+        "igneous", "ignite", "iguana", "imagine", "immense", "immerse", "impulse", "inboard", "inbound", "incline",
+        "include", "indexer", "indoors", "infield", "inflow", "insight", "inspire", "install", "instant", "integer",
+        "intense", "interim", "involve", "isotope", "itemize", "ivories",
+    ),
+}
+
+# Normalize buckets strictly by exact character length so every pick is deterministic in length.
+_PASS_BUCKETS = {
+    k: tuple(sorted({w for ws in _PASS_WORDS.values() for w in ws if len(w) == k and w.isalpha() and w.isascii()}))
+    for k in (3, 4, 5, 6, 7)
+}
+_PASS_SYMBOLS = "@#$!%&*"
+
+
+def _pick_compound_words(target_len: int) -> str:
+    n = max(6, int(target_len))
+    if n <= 10:
+        pairs = [(a, n - a) for a in (3, 4, 5, 6, 7) if (n - a) in _PASS_BUCKETS]
+        la, lb = secrets.choice(pairs)
+        w1 = secrets.choice(_PASS_BUCKETS[la])
+        w2 = secrets.choice(_PASS_BUCKETS[lb])
+        if w2 == w1 and len(_PASS_BUCKETS[lb]) > 1:
+            w2 = secrets.choice([w for w in _PASS_BUCKETS[lb] if w != w1])
+        return w1 + w2
+    if n <= 14:
+        combos = [(a, n - a) for a in (5, 6, 7) if (n - a) in _PASS_BUCKETS]
+        combos += [
+            (a, b, n - a - b)
+            for a in (3, 4, 5)
+            for b in (3, 4, 5)
+            if (n - a - b) in _PASS_BUCKETS
+        ]
+        lens = secrets.choice(combos)
+    else:
+        parts = []
+        rem = n
+        while rem > 7:
+            choices = [k for k in (4, 5, 6, 7) if rem - k >= 3]
+            if not choices:
+                choices = [3]
+            k = secrets.choice(choices)
+            parts.append(k)
+            rem -= k
+        if rem in _PASS_BUCKETS:
+            parts.append(rem)
+        else:
+            parts[-1] = min(7, parts[-1] + rem)
+        lens = tuple(parts)
+    words = []
+    for lk in lens:
+        pool = _PASS_BUCKETS[lk]
+        w = secrets.choice(pool)
+        if w in words and len(pool) > 1:
+            w = secrets.choice([x for x in pool if x not in words])
+        words.append(w)
+    return "".join(words)
+
+
 def gen_proton_pass(length: int = 12) -> str:
-    u = string.ascii_uppercase
-    lo = string.ascii_lowercase
-    d = string.digits
-    s = "!@#$%^&*_-+="
-    all_chars = u + lo + d + s
-    chars = [
-        secrets.choice(u),
-        secrets.choice(lo),
-        secrets.choice(d),
-        secrets.choice(s),
-    ] + [secrets.choice(all_chars) for _ in range(max(0, length - 4))]
-    secrets.SystemRandom().shuffle(chars)
-    return "".join(chars)
+    target = max(9, int(length))
+    body = _pick_compound_words(target - 3)
+    digits = "%02d" % (secrets.randbelow(90) + 10)
+    sym = secrets.choice(_PASS_SYMBOLS)
+    return body + digits + sym
 
 
 def get_default_autostart_cmd() -> str:
@@ -3250,6 +3523,188 @@ def _claude_discovery_enabled() -> bool:
     return True
 
 
+def _opencode_discovery_enabled() -> bool:
+    if OPENCODE_DB_FILE != _DEFAULT_OPENCODE_DB_FILE:
+        return True
+    if (
+        SLOTS_FILE != _DEFAULT_SLOTS_FILE
+        and VAULT_DIR != _DEFAULT_VAULT_DIR
+        and T3_PROVIDERS_DIR != _DEFAULT_T3_PROVIDERS_DIR
+    ):
+        return False
+    return True
+
+
+def _open_opencode_ro(path: str):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        uri = "file:%s?mode=ro" % urllib.request.pathname2url(os.path.abspath(path))
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+    except Exception:
+        return None
+
+
+def _read_opencode_auth(path: str = None):
+    fpath = path or OPENCODE_DB_FILE
+    conn = _open_opencode_ro(fpath)
+    if conn is None:
+        return None
+    try:
+        cur = conn.cursor()
+        row = cur.execute(
+            "SELECT id, label, value, time_updated FROM credential "
+            "WHERE integration_id = 'opencode' AND active = 1 "
+            "ORDER BY time_updated DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            row = cur.execute(
+                "SELECT id, label, value, time_updated FROM credential "
+                "WHERE integration_id = 'opencode' "
+                "ORDER BY time_updated DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        cred_id, row_label, raw_val, updated = row
+        val = json.loads(raw_val) if isinstance(raw_val, str) else None
+        if not isinstance(val, dict):
+            return None
+        cred_type = str(val.get("type") or "").strip().lower()
+        if cred_type == "oauth":
+            token = _quota_token_string(val.get("access"))
+        else:
+            token = _quota_token_string(val.get("key") or val.get("access"))
+        if not token:
+            return None
+        meta = val.get("metadata") if isinstance(val.get("metadata"), dict) else {}
+        server = str(meta.get("server") or _OPENCODE_DEFAULT_CONSOLE).strip().rstrip("/")
+        if not server.startswith("https://"):
+            server = _OPENCODE_DEFAULT_CONSOLE
+        org_id = str(meta.get("orgID") or "").strip()
+        email = str(meta.get("email") or row_label or "").strip()
+        return {
+            "type": cred_type or "oauth",
+            "token": token,
+            "server": server,
+            "org_id": org_id,
+            "email": email,
+            "cred_sig": (str(cred_id or ""), int(updated or 0), org_id, email),
+            "path": fpath,
+        }
+    except Exception:
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _opencode_cred_sig(path: str):
+    auth = _read_opencode_auth(path)
+    return auth["cred_sig"] if auth else None
+
+
+def _is_opencode_rate_limit_error(err_obj) -> bool:
+    if not err_obj:
+        return False
+    text = json.dumps(err_obj, ensure_ascii=True).lower() if not isinstance(err_obj, str) else err_obj.lower()
+    return any(
+        needle in text
+        for needle in ("freeusagelimit", "rate_limit", "rate limit", "usage limit", "429", "too many requests")
+    )
+
+
+def _read_opencode_local_usage(path: str = None) -> dict:
+    fpath = path or OPENCODE_DB_FILE
+    out = {
+        "steps_24h": 0,
+        "tokens_24h": 0,
+        "cost_24h": 0.0,
+        "steps_7d": 0,
+        "tokens_7d": 0,
+        "cost_7d": 0.0,
+        "limited": False,
+        "last_limit_ms": 0,
+    }
+    conn = _open_opencode_ro(fpath)
+    if conn is None:
+        return out
+    try:
+        now_ms = int(time.time() * 1000)
+        since_7d = now_ms - 7 * 86400 * 1000
+        since_24h = now_ms - 86400 * 1000
+        since_rl = now_ms - _OPENCODE_RATE_LIMIT_WINDOW_MS
+        cur = conn.cursor()
+        rows = cur.execute(
+            "SELECT time_created, data FROM session_message "
+            "WHERE type = 'assistant' AND time_created >= ? "
+            "ORDER BY time_created ASC",
+            (since_7d,),
+        ).fetchall()
+        last_ok_ms = 0
+        last_rl_ms = 0
+        for tc, raw in rows:
+            try:
+                tc_ms = int(tc or 0)
+                d = json.loads(raw) if isinstance(raw, str) else None
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            tok = d.get("tokens") if isinstance(d.get("tokens"), dict) else {}
+            cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+            total_tok = (
+                int(tok.get("input") or 0)
+                + int(tok.get("output") or 0)
+                + int(tok.get("reasoning") or 0)
+                + int(cache.get("read") or 0)
+                + int(cache.get("write") or 0)
+            )
+            cost_val = float(d.get("cost") or 0.0)
+            out["steps_7d"] += 1
+            out["tokens_7d"] += max(0, total_tok)
+            out["cost_7d"] += max(0.0, cost_val)
+            if tc_ms >= since_24h:
+                out["steps_24h"] += 1
+                out["tokens_24h"] += max(0, total_tok)
+                out["cost_24h"] += max(0.0, cost_val)
+            err_obj = d.get("error")
+            if err_obj and tc_ms >= since_rl and _is_opencode_rate_limit_error(err_obj):
+                last_rl_ms = max(last_rl_ms, tc_ms)
+            elif not err_obj and (total_tok > 0 or d.get("finish")):
+                last_ok_ms = max(last_ok_ms, tc_ms)
+        if last_rl_ms > 0 and last_rl_ms >= last_ok_ms:
+            out["limited"] = True
+            out["last_limit_ms"] = last_rl_ms
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def fmt_tokens_short(n) -> str:
+    try:
+        v = int(n or 0)
+    except (TypeError, ValueError):
+        v = 0
+    if v < 0:
+        v = 0
+    if v >= 1_000_000:
+        return "%.1fM" % (v / 1_000_000.0)
+    if v >= 10_000:
+        return "%dK" % int(round(v / 1000.0))
+    if v >= 1_000:
+        return "%.1fK" % (v / 1000.0)
+    return str(v)
+
+
 def _standalone_agy_discovery_enabled() -> bool:
     if GEMINI_DIR != _DEFAULT_GEMINI_DIR:
         return True
@@ -3443,7 +3898,7 @@ def _t3_quota_settings():
             return previous
         supported = {}
         for name, entry in instances.items():
-            if not isinstance(entry, dict) or entry.get("driver") not in ("antigravity", "codex", "claudeAgent"):
+            if not isinstance(entry, dict) or entry.get("driver") not in ("antigravity", "codex", "claudeAgent", "opencode"):
                 continue
             config = _instance_config(entry)
             provider = {key: entry[key] for key in ("driver", "enabled", "displayName") if key in entry}
@@ -3487,6 +3942,18 @@ def _instance_alias(instance, fallback):
 
 def _instance_auth_path(instance, driver):
     config = _instance_config(instance)
+    if driver == "opencode":
+        home = config.get("homePath", "")
+        if not isinstance(home, str):
+            return None
+        if not home.strip():
+            return OPENCODE_DB_FILE
+        home = os.path.expanduser(home.strip())
+        if not os.path.isabs(home) or home.startswith(("//", "\\\\")) or "\0" in home:
+            return None
+        if os.name == "nt" and not re.fullmatch(r"[A-Za-z]:", os.path.splitdrive(home)[0]):
+            return None
+        return home if home.lower().endswith(".db") else os.path.join(home, "opencode.db")
     is_codex = driver == "codex"
     if is_codex and config.get("setupMode") == "managed":
         return None
@@ -3541,12 +4008,15 @@ def _configured_cli_paths(instances):
                 yield None, "claudeAgent", {}, claude_cand
             else:
                 yield None, "claudeAgent", {}, claude_default
+
+        if _opencode_discovery_enabled() and os.path.isfile(OPENCODE_DB_FILE):
+            yield None, "opencode", {}, OPENCODE_DB_FILE
         return
     for instance_id, instance in instances.items():
         if not isinstance(instance, dict):
             continue
         driver = instance.get("driver")
-        if driver in ("codex", "claudeAgent") and _instance_enabled(instance, driver):
+        if driver in ("codex", "claudeAgent", "opencode") and _instance_enabled(instance, driver):
             path = _instance_auth_path(instance, driver)
             if path:
                 yield instance_id, driver, instance, path
@@ -3561,17 +4031,24 @@ def _read_claude_access_token(path):
 
 def _discover_cli_accounts(instances):
     for instance_id, driver, config, path in _configured_cli_paths(instances):
+        cred_sig = None
         if driver == "codex":
             auth = _read_codex_auth(path)
             if not auth:
                 continue
             email = auth["email"]
+        elif driver == "opencode":
+            auth = _read_opencode_auth(path)
+            if not auth:
+                continue
+            email = auth["email"]
+            cred_sig = auth["cred_sig"]
         else:
             if not _read_claude_access_token(path):
                 continue
             email = ""
         label = instance_id if instance_id is not None else driver
-        yield {
+        item = {
             "provider": driver.lower(),
             "instance_id": instance_id,
             "label": label,
@@ -3580,6 +4057,9 @@ def _discover_cli_accounts(instances):
             "email": email,
             "path": path,
         }
+        if cred_sig is not None:
+            item["credential_sig"] = cred_sig
+        yield item
 
 
 def _managed_antigravity_accounts(instances, t3_entries, vault_by_email):
@@ -3715,6 +4195,11 @@ def resolve_t3_instance_emails(instance_ids) -> set:
             cdx = _read_codex_auth()
             if cdx and cdx.get("email"):
                 emails.add(cdx["email"].lower())
+            continue
+        if inst_id.lower() == "opencode":
+            oc = _read_opencode_auth()
+            if oc and oc.get("email"):
+                emails.add(oc["email"].lower())
             continue
         h = hashlib.sha256(inst_id.encode("utf-8")).hexdigest().lower()
         matched = by_hash.get(h)
@@ -3891,10 +4376,16 @@ def check_accounts_changed() -> bool:
     except OSError:
         vault_files = []
     instances = _t3_quota_settings()
-    cli_files = sorted({path for _, _, _, path in _configured_cli_paths(instances)})
+    cli_entries = list(_configured_cli_paths(instances))
+    cli_files = sorted({path for _, drv, _, path in cli_entries if drv != "opencode"})
+    oc_files = sorted({path for _, drv, _, path in cli_entries if drv == "opencode"})
     extra_agy = _standalone_agy_oauth_paths() if (not vault_files and _standalone_agy_discovery_enabled()) else []
     paths = [SLOTS_FILE, *vault_files, *_iter_t3_token_paths(), *extra_agy, *cli_files]
-    snapshot = (instances, tuple((path, _quota_file_sig(path)) for path in paths))
+    snapshot = (
+        instances,
+        tuple((path, _quota_file_sig(path)) for path in paths),
+        tuple((path, _opencode_cred_sig(path)) for path in oc_files),
+    )
 
     with _SLOTS_STAT_LOCK:
         if snapshot == _SLOTS_STAT_CACHE.get("snapshot"):
@@ -4097,7 +4588,8 @@ def discover_all_accounts() -> list:
     accounts.sort(key=lambda a: (a["slot_num"] is None, a["slot_num"] or 0, a["label"]))
     accounts.extend(_discover_cli_accounts(instances))
     for account in accounts:
-        account["credential_sig"] = _quota_file_sig(account["path"])
+        if "credential_sig" not in account:
+            account["credential_sig"] = _quota_file_sig(account["path"])
     return accounts
 
 
@@ -4643,6 +5135,8 @@ def fetch_codex_quota(acc_info: dict, timeout: float = 6.0) -> dict:
         limit_reached = bool(rl.get("limit_reached", False))
         cdx_w, cdx_w_rst = _parse_codex_window(rl.get("secondary_window"), "7d", limit_reached=limit_reached)
         cdx_5h, cdx_5h_rst = _parse_codex_window(rl.get("primary_window"), "5h", limit_reached=limit_reached)
+        if round(cdx_w * 100) <= 0:
+            cdx_5h = 0.0
 
         final_email = str(data.get("email") or email or ident.get("email") or "").strip()
         out = _acc_identity(acc_info, email_override=final_email)
@@ -4709,12 +5203,174 @@ def fetch_claude_quota(acc_info: dict, timeout: float = 6.0) -> dict:
     return dict(result, error="Claude usage unavailable")
 
 
+def _fmt_epoch_ms_countdown(val) -> str:
+    if isinstance(val, (int, float)) and val > 0:
+        try:
+            iso = datetime.fromtimestamp(float(val) / 1000.0, tz=timezone.utc).isoformat()
+            return fmt_countdown(iso)
+        except Exception:
+            return ""
+    if isinstance(val, str) and val.strip():
+        return fmt_countdown(val.strip())
+    return ""
+
+
+def fetch_opencode_quota(acc_info: dict, timeout: float = 6.0) -> dict:
+    auth = _read_opencode_auth(acc_info.get("path"))
+    if not auth:
+        return dict(_acc_identity(acc_info), error="OpenCode auth unavailable")
+
+    ident = _acc_identity(acc_info, email_override=auth["email"] or acc_info.get("email", ""))
+    local = _read_opencode_local_usage(auth["path"])
+    req_timeout = max(0.5, float(timeout))
+    token = auth["token"]
+    org_id = auth["org_id"]
+    server = auth["server"]
+
+    go_box = [None, None]
+    bud_box = [None, None]
+
+    def _probe(url, extra_headers, box):
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": _OPENCODE_UA,
+        }
+        headers.update(extra_headers)
+        req = urllib.request.Request(url, headers=headers)
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                raw = resp.read(1024 * 1024 + 1)
+                data = json.loads(raw) if len(raw) <= 1024 * 1024 else None
+                box[0] = (int(getattr(resp, "status", 200) or 200), data)
+        except urllib.error.HTTPError as err:
+            body_data = None
+            try:
+                raw = err.read(64 * 1024)
+                body_data = json.loads(raw)
+            except Exception:
+                pass
+            box[0] = (int(err.code), body_data)
+        except Exception as exc:
+            box[1] = exc
+
+    go_hdrs = {"x-opencode-org-id": org_id} if org_id else {}
+    bud_hdrs = {"x-org-id": org_id} if org_id else {}
+    bud_url = f"{server}/api/policies/current-budgets"
+
+    t_bud = threading.Thread(target=_probe, args=(bud_url, bud_hdrs, bud_box), daemon=True)
+    t_bud.start()
+    _probe(_OPENCODE_GO_USAGE_URL, go_hdrs, go_box)
+    t_bud.join(timeout=req_timeout)
+
+    go_res, _go_exc = go_box
+    bud_res, _bud_exc = bud_box
+
+    base = dict(ident)
+    base.update({
+        "has_claude": False,
+        "oc_24h_steps": local["steps_24h"],
+        "oc_24h_tokens": local["tokens_24h"],
+        "oc_7d_steps": local["steps_7d"],
+        "oc_7d_tokens": local["tokens_7d"],
+        "oc_limited": bool(local["limited"]),
+    })
+
+    # 1. OpenCode Go subscription meters (rolling 5h / weekly / monthly)
+    if go_res is not None and go_res[0] == 200 and isinstance(go_res[1], dict):
+        usage = go_res[1].get("usage")
+        if isinstance(usage, dict):
+            parsed = {}
+            any_limited = False
+            for src_key, val_k, rst_k in (
+                ("rolling", "oc_5h", "oc_5h_rst"),
+                ("weekly", "oc_w", "oc_w_rst"),
+                ("monthly", "oc_m", "oc_m_rst"),
+            ):
+                meter = usage.get(src_key)
+                if not isinstance(meter, dict):
+                    continue
+                pct = meter.get("percent")
+                if type(pct) in (int, float) and 0 <= pct <= 100:
+                    rem = max(0.0, min(1.0, 1.0 - float(pct) / 100.0))
+                    if str(meter.get("status") or "").lower() == "rate-limited":
+                        rem = 0.0
+                        any_limited = True
+                    parsed[val_k] = rem
+                    parsed[rst_k] = _fmt_epoch_ms_countdown(meter.get("resetsAt"))
+            if parsed:
+                base.update(parsed)
+                base["oc_mode"] = "go"
+                base["oc_plan"] = "GO"
+                base["oc_limited"] = bool(any_limited)
+                return base
+
+    # 2. Console spending budgets (pay-as-you-go caps)
+    if bud_res is not None and bud_res[0] == 200 and isinstance(bud_res[1], list) and bud_res[1]:
+        best_bud = None
+        for item in bud_res[1]:
+            if not isinstance(item, dict):
+                continue
+            lim = item.get("limitDollars")
+            if lim is None:
+                lim = item.get("limit")
+            spent = item.get("spentDollars")
+            if spent is None:
+                spent = item.get("spent", 0.0)
+            try:
+                lim_f = float(lim)
+                spent_f = float(spent or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if lim_f <= 0:
+                continue
+            rem = max(0.0, min(1.0, (lim_f - spent_f) / lim_f))
+            cand = (rem, spent_f, lim_f, _fmt_epoch_ms_countdown(item.get("resetsAt")))
+            if best_bud is None or cand[0] < best_bud[0]:
+                best_bud = cand
+        if best_bud is not None:
+            base["oc_mode"] = "budget"
+            base["oc_plan"] = "BUDGET"
+            base["oc_bud"] = best_bud[0]
+            base["oc_bud_spent"] = best_bud[1]
+            base["oc_bud_limit"] = best_bud[2]
+            base["oc_bud_rst"] = best_bud[3]
+            if best_bud[0] <= 0.0:
+                base["oc_limited"] = True
+            return base
+
+    # 3. Free plan (confirmed via budgets HTTP 200 [] or Go HTTP 403 EntitlementError)
+    go_code = go_res[0] if go_res is not None else None
+    bud_code = bud_res[0] if bud_res is not None else None
+    if go_code == 401 or bud_code == 401:
+        return dict(ident, error="OpenCode HTTP 401")
+
+    go_entitlement_free = (
+        go_code == 403
+        and isinstance(go_res[1], dict)
+        and isinstance(go_res[1].get("error"), dict)
+        and str(go_res[1]["error"].get("type") or "") == "EntitlementError"
+    )
+    if bud_code == 200 or go_entitlement_free:
+        base["oc_mode"] = "free"
+        base["oc_plan"] = "FREE"
+        return base
+
+    if go_code is not None:
+        return dict(ident, error=f"OpenCode HTTP {go_code}")
+    if bud_code is not None:
+        return dict(ident, error=f"OpenCode HTTP {bud_code}")
+    return dict(ident, error="OpenCode usage unavailable")
+
+
 def fetch_account_quota(acc_info: dict, timeout: float = 6.0) -> dict:
     provider = str(acc_info.get("provider") or "antigravity").lower()
     if provider == "codex":
         return fetch_codex_quota(acc_info, timeout=timeout)
     if provider == "claudeagent":
         return fetch_claude_quota(acc_info, timeout=timeout)
+    if provider == "opencode":
+        return fetch_opencode_quota(acc_info, timeout=timeout)
     if provider != "antigravity":
         return dict(_acc_identity(acc_info), error="Unsupported quota provider")
     at, em, msg = _get_valid_token_from_file(
@@ -4769,21 +5425,28 @@ def fetch_account_quota(acc_info: dict, timeout: float = 6.0) -> dict:
     rem_wait = max(0.05, daily_timeout - (time.monotonic() - t0))
     daily_thread.join(timeout=rem_wait)
     daily = daily_box[0] if isinstance(daily_box[0], dict) else None
+    seen = aicode_seen.union(daily or {})
     claude_keys = ("cl_w", "cl_5h")
     daily_has_cl = daily is not None and any(k in daily for k in claude_keys)
 
     if res is not None:
+        model_ids = set()
+        if isinstance(aicode_models, list):
+            model_ids = {_quota_model_id(bucket) for bucket in aicode_models if isinstance(bucket, dict)}
+            model_ids.discard("")
+        aicode_has_cl_models = any(mid.startswith(("claude-", "gpt-oss-")) for mid in model_ids)
+        # Weekly-only plans can carry a reset timestamp on unused, full 3p buckets.
+        weekly_gemini_only = (
+            "gem_w" in seen and "gem_5h" not in seen
+            and bool(model_ids) and all(mid.startswith("gemini-") for mid in model_ids)
+        )
         aicode_cl_real = any(
-            k in aicode_seen and (res[k] < 0.999 or k in aicode_group_rst)
+            k in aicode_seen and (res[k] < 0.999 or (k in aicode_group_rst and not weekly_gemini_only))
             for k in claude_keys
         )
         has_claude = daily_has_cl or aicode_cl_real
         if daily is None:
             if isinstance(aicode_models, list):
-                aicode_has_cl_models = any(
-                    _quota_model_id(bucket).startswith(("claude-", "gpt-oss-"))
-                    for bucket in aicode_models if isinstance(bucket, dict)
-                )
                 has_claude = has_claude or aicode_has_cl_models
             else:
                 # Older responses without a model list only have the summary to go on.
@@ -4827,7 +5490,6 @@ def fetch_account_quota(acc_info: dict, timeout: float = 6.0) -> dict:
         ident["error"] = aicode_err or "Quota fetch failed"
         return ident
 
-    seen = aicode_seen.union(daily or {})
     weekly_only = (
         ident["provider"].lower() == "antigravity"
         and "gem_w" in seen and "gem_5h" not in seen and not has_claude
@@ -4835,6 +5497,8 @@ def fetch_account_quota(acc_info: dict, timeout: float = 6.0) -> dict:
     res.update(has_claude=has_claude, weekly_only=weekly_only, has_5h="gem_5h" in seen)
     if weekly_only:
         res.update(gem_5h=0.0, gem_5h_rst="")
+    elif "gem_w" in seen and round(float(res.get("gem_w", 0.0)) * 100) <= 0:
+        res["gem_5h"] = 0.0
     if not has_claude:
         res.update(cl_w=0.0, cl_5h=0.0, cl_rst="", cl_5h_rst="")
     elif round(float(res.get("cl_w", 0.0)) * 100) <= 0:
@@ -5254,6 +5918,7 @@ class MediaMonitor:
         self._bridge_failed = False
         self._bridge_active = False
         self._bridge_can_seek = False
+        self._bridge_client_id = ""
         self._mixer = None
         self._mixer_failed = False
         self._app_vol_cache = []
@@ -5713,9 +6378,15 @@ class MediaMonitor:
         # Merge browser extension bridge state (YouTube / YT Music / SoundCloud / Spotify Web)
         b_state = None
         bridge = self._ensure_bridge()
+        smtc_title = str(base.get("title") or "") if base.get("has_media") else ""
         if bridge is not None:
             try:
-                b_state = bridge.get_fresh_state(max_age_sec=8.0)
+                b_state = bridge.get_fresh_state(max_age_sec=8.0, title=smtc_title)
+                connected_state = b_state or (smtc_title and bridge.get_fresh_state(max_age_sec=8.0))
+                if connected_state:
+                    base["bridge_connected"] = True
+                    if connected_state.get("update_required"):
+                        base["bridge_update_required"] = True
             except Exception:
                 b_state = None
 
@@ -5724,21 +6395,14 @@ class MediaMonitor:
             app_low = str(base.get("app_name", "") or "").lower()
             is_browser = any(
                 b in app_low
-                for b in ("browser", "zen", "firefox", "chrome", "edge", "brave", "opera", "vivaldi", "arc")
+                for b in ("browser", "zen", "firefox", "chrome", "edge", "brave", "opera", "vivaldi", "arc", "spotify")
             )
-            smtc_title = str(base.get("title", "") or "").strip().lower()
-            b_title = str(b_state.get("title", "") or "").strip().lower()
-            titles_match = bool(
-                smtc_title and b_title
-                and (smtc_title == b_title or smtc_title in b_title or b_title in smtc_title)
-            )
-            smtc_missing_dur = float(base.get("duration_sec", 0.0) or 0.0) <= 0.0
-            no_smtc_media = not bool(base.get("has_media", False))
-            use_bridge = no_smtc_media or titles_match or (is_browser and smtc_missing_dur)
+            use_bridge = not base.get("has_media") or bool(smtc_title.strip()) or is_browser
 
         if use_bridge:
-            base["bridge_connected"] = True
             base["bridge_source"] = str(b_state.get("source") or "")
+            base["bridge_queue_kind"] = str(b_state.get("queue_kind") or "queue")
+            base["bridge_client_id"] = b_state.get("client_id", "")
             base["is_live"] = bool(b_state.get("is_live", False))
             try:
                 b_pos = max(0.0, float(b_state.get("position_sec", 0.0) or 0.0))
@@ -5759,6 +6423,7 @@ class MediaMonitor:
             q_raw = b_state.get("queue")
             if isinstance(q_raw, list):
                 base["queue"] = list(q_raw)
+            base["suggestions"] = list(b_state.get("suggestions") or [])
             if not base.get("has_media"):
                 b_st = str(b_state.get("status") or "idle").lower()
                 b_tit = str(b_state.get("title") or "").strip()
@@ -5771,10 +6436,12 @@ class MediaMonitor:
             with self._lock:
                 self._bridge_active = True
                 self._bridge_can_seek = bool(base["can_seek"])
+                self._bridge_client_id = base["bridge_client_id"]
         else:
             with self._lock:
                 self._bridge_active = False
                 self._bridge_can_seek = False
+                self._bridge_client_id = ""
 
         # Refresh Per-App Audio Mixer list (1.5s cache)
         now_m = time.monotonic()
@@ -5879,11 +6546,12 @@ class MediaMonitor:
             return False
         with self._lock:
             use_bridge = self._bridge_active and self._bridge_can_seek
+            client_id = self._bridge_client_id
         if use_bridge:
             bridge = self._ensure_bridge()
             if bridge is not None:
                 try:
-                    if bridge.enqueue_command({"type": "seek_fraction", "value": val}):
+                    if bridge.enqueue_command({"type": "seek_fraction", "value": val, "client_id": client_id}):
                         return True
                 except Exception:
                     pass
@@ -5892,7 +6560,7 @@ class MediaMonitor:
         res = self._run_async(self._seek_fraction_async(val), timeout=2.0)
         return bool(res)
 
-    def play_queue_index(self, idx: int) -> bool:
+    def play_queue_index(self, idx: int, client_id="", url="", title="") -> bool:
         if self._stopped:
             return False
         try:
@@ -5905,7 +6573,10 @@ class MediaMonitor:
         if bridge is None:
             return False
         try:
-            return bool(bridge.enqueue_command({"type": "play_queue_index", "index": q_idx}))
+            return bool(bridge.enqueue_command({
+                "type": "play_queue_index", "index": q_idx,
+                "client_id": client_id, "url": url, "title": title,
+            }))
         except Exception:
             return False
 

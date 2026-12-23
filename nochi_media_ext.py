@@ -20,12 +20,14 @@ _log = logging.getLogger("nochi.media_ext")
 _MAX_STATE_BODY_BYTES = 128 * 1024  # 128 KB
 _MAX_QUEUE_ITEMS = 20
 _MAX_COMMAND_QUEUE = 16
+_YOUTUBE_DURATION_PROTOCOL = 2
 
 _ALLOWED_EXACT_ORIGINS = frozenset({
     "https://www.youtube.com",
     "https://music.youtube.com",
     "https://soundcloud.com",
     "https://open.spotify.com",
+    "https://xpui.app.spotify.com",
 })
 _ALLOWED_PREFIX_ORIGINS = (
     "moz-extension://",
@@ -65,6 +67,15 @@ def _safe_str(val, max_len: int = 512) -> str:
     return s
 
 
+def _safe_https_url(val, max_len: int = 512) -> str:
+    s = _safe_str(val, max_len).strip()
+    if s.startswith("//"):
+        s = "https:" + s
+    if s.startswith("https://"):
+        return s[:max_len]
+    return ""
+
+
 def _normalize_queue_item(item, fallback_idx: int) -> dict | None:
     if not isinstance(item, dict):
         return None
@@ -78,20 +89,33 @@ def _normalize_queue_item(item, fallback_idx: int) -> dict | None:
         "artist": _safe_str(item.get("artist", ""), 256),
         "duration_sec": _clamp_float(item.get("duration_sec", 0.0), 0.0, 864000.0, 0.0),
         "active": bool(item.get("active", False)),
+        "thumbnail": _safe_https_url(item.get("thumbnail", ""), 512),
+        "url": _safe_https_url(item.get("url", ""), 512),
     }
 
 
-def _normalize_state_payload(data: dict) -> dict:
-    raw_queue = data.get("queue")
-    queue: list[dict] = []
-    if isinstance(raw_queue, list):
-        for i, entry in enumerate(raw_queue[:_MAX_QUEUE_ITEMS]):
+def _normalize_queue(raw_items, trusted_duration=True) -> list[dict]:
+    queue = []
+    if isinstance(raw_items, list):
+        for i, entry in enumerate(raw_items[:_MAX_QUEUE_ITEMS]):
             norm = _normalize_queue_item(entry, i)
             if norm is not None:
+                if not trusted_duration:
+                    norm["duration_sec"] = 0.0
                 queue.append(norm)
+    return queue
+
+
+def _normalize_state_payload(data: dict) -> dict:
+    source = _safe_str(data.get("source", ""), 64)
+    # Legacy YouTube clients can concatenate two time labels into one duration.
+    update_required = source == "youtube" and data.get("protocol_version") != _YOUTUBE_DURATION_PROTOCOL
+    q_kind = _safe_str(data.get("queue_kind", ""), 32).strip().lower()
+    if q_kind not in ("queue", "suggestions"):
+        q_kind = "queue"
 
     return {
-        "source": _safe_str(data.get("source", ""), 64),
+        "source": source,
         "title": _safe_str(data.get("title", ""), 256),
         "artist": _safe_str(data.get("artist", ""), 256),
         "position_sec": _clamp_float(data.get("position_sec", 0.0), 0.0, 864000.0, 0.0),
@@ -99,7 +123,11 @@ def _normalize_state_payload(data: dict) -> dict:
         "is_live": bool(data.get("is_live", False)),
         "status": _safe_str(data.get("status", ""), 32),
         "can_seek": bool(data.get("can_seek", False)),
-        "queue": queue,
+        "client_id": _safe_str(data.get("client_id", ""), 64),
+        "queue": _normalize_queue(data.get("queue"), trusted_duration=not update_required),
+        "suggestions": _normalize_queue(data.get("suggestions"), trusted_duration=not update_required),
+        "update_required": update_required,
+        "queue_kind": q_kind,
         "received_mono": time.monotonic(),
     }
 
@@ -225,8 +253,8 @@ class MediaBridgeServer:
         self._lock = threading.Lock()
         self._server: _BridgeHTTPServer | None = None
         self._thread: threading.Thread | None = None
-        self._state: dict | None = None
-        self._commands: list[dict] = []
+        self._states: dict[str, dict] = {}
+        self._commands: list[tuple[float, dict]] = []
 
     def start(self) -> bool:
         with self._lock:
@@ -283,29 +311,45 @@ class MediaBridgeServer:
 
     def _update_state_and_pop_commands(self, state: dict) -> list[dict]:
         with self._lock:
-            self._state = state
-            cmds = self._commands
-            self._commands = []
-            return cmds
+            client = state["client_id"]
+            self._states.pop(client, None)
+            self._states[client] = state
+            if len(self._states) > 16:
+                del self._states[next(iter(self._states))]
+            cutoff = state["received_mono"] - 8.0
+            commands, pending = [], []
+            for created, cmd in self._commands:
+                if created < cutoff:
+                    continue
+                if cmd.get("client_id", "") in ("", client):
+                    commands.append(cmd)
+                else:
+                    pending.append((created, cmd))
+            self._commands = pending
+            return commands
 
-    def get_fresh_state(self, max_age_sec: float = 8.0) -> dict | None:
+    def get_fresh_state(self, max_age_sec: float = 8.0, title: str = "") -> dict | None:
+        title = title.strip().casefold()
         with self._lock:
-            if self._state is None:
+            cutoff = time.monotonic() - max_age_sec
+            fresh = [state for state in reversed(self._states.values()) if state["received_mono"] > cutoff]
+            if title:
+                fresh = [state for state in fresh if state["title"].strip().casefold() == title]
+            if not fresh:
                 return None
-            age = time.monotonic() - self._state.get("received_mono", 0.0)
-            if age > max_age_sec:
-                return None
-            copy = dict(self._state)
-            copy["queue"] = [dict(item) for item in self._state.get("queue", [])]
-            return copy
+            chosen = next((state for state in fresh if state["status"] == "playing"), fresh[0])
+            return dict(chosen, queue=[dict(item) for item in chosen["queue"]],
+                        suggestions=[dict(item) for item in chosen["suggestions"]])
 
     def enqueue_command(self, cmd: dict) -> bool:
         if not isinstance(cmd, dict):
             return False
         with self._lock:
+            now = time.monotonic()
+            self._commands = [(created, item) for created, item in self._commands if created >= now - 8.0]
             if len(self._commands) >= _MAX_COMMAND_QUEUE:
                 return False
-            self._commands.append(dict(cmd))
+            self._commands.append((now, dict(cmd)))
             return True
 
 

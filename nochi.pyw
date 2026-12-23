@@ -20,8 +20,10 @@ import traceback
 # ---------------------------------------------------------------------------
 if getattr(sys, "frozen", False):
     _APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+    _BUNDLE_DIR = getattr(sys, "_MEIPASS", _APP_DIR)
 else:
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
+    _BUNDLE_DIR = _APP_DIR
 if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
@@ -275,9 +277,25 @@ except ImportError:
     get_codex_logo_photo = None
 
 try:
+    from nochi_monitors import fmt_tokens_short
+except ImportError:
+    def fmt_tokens_short(n):
+        v = max(0, int(n or 0))
+        if v >= 1_000_000:
+            return "%.1fM" % (v / 1_000_000.0)
+        if v >= 1_000:
+            return "%dK" % int(round(v / 1000.0))
+        return str(v)
+
+try:
     from nochi_ui import get_claude_logo_photo
 except ImportError:
     get_claude_logo_photo = None
+
+try:
+    from nochi_ui import get_opencode_logo_photo
+except ImportError:
+    get_opencode_logo_photo = None
 
 try:
     from nochi_ui import get_album_art_photo
@@ -321,7 +339,7 @@ _DEVWATCH_CLS_SEQ    = 0
 _DEFAULT_THEME      = "OLED"
 _DEFAULT_PANEL_W    = 560
 _QUOTA_COMPACT_ROW_H = 54
-_DWM_PANEL_R        = 8
+_DWM_PANEL_R        = 14
 _DWM_TOP_HIDE       = 8
 _DEFAULT_ALL_MON    = True
 _DEFAULT_HOVER_OPEN = True
@@ -335,6 +353,7 @@ _VALID_MODULE_MODES    = ("auto", "on", "off")
 _TAB_ORDER             = ("media", "home", "cfg")
 _WING_GAP              = 8
 _MEDIA_WING_W          = 350
+_BROWSER_BRIDGE_FILES  = ("manifest.json", "background.js", "content.js")
 _CFG_WING_W            = 400
 _DEFAULT_MEDIA_DATA    = {
     "has_media": False,
@@ -672,6 +691,12 @@ class _SideWing:
         self.canvas.bind("<B1-Motion>", lambda e, s=side: app._on_wing_drag(s, e))
         self.canvas.bind("<ButtonRelease-1>", lambda e, s=side: app._on_wing_release(s, e))
         self.canvas.bind("<Motion>", lambda e, s=side: app._on_wing_motion(s, e))
+        if side == "media":
+            self.canvas.bind("<MouseWheel>", app._on_media_wing_wheel)
+            self.win.bind("<Prior>", lambda e: app._scroll_media_list(-1, page=True))
+            self.win.bind("<Next>", lambda e: app._scroll_media_list(1, page=True))
+        else:
+            self.canvas.bind("<MouseWheel>", app._on_wing_wheel)
 
         self.hwnd = None
         self.photo_refs = []
@@ -850,11 +875,19 @@ class NochiApp:
         self._drag_wing = None
         self._cfg_open_dd = None
         self._media_data = dict(_DEFAULT_MEDIA_DATA)
+        self._media_list_scope = None
+        self._media_list_kind = "queue"
+        self._media_list_offsets = {"queue": 0, "suggestions": 0}
+        self._media_list_view = None
         self._media_busy = False
         self._media_queue = queue.Queue()
         self._media_poll_job = None
         self._media_eq_phase = 0
         self._media_eq_job = None
+        self._queue_thumb_bytes = {}
+        self._queue_thumb_inflight = set()
+        self._bridge_setup_msg = ""
+        self._bridge_setup_until = 0.0
         self._vol_slider_box = None
         self._seek_slider_box = None
         self._app_vol_sliders = []
@@ -1069,13 +1102,66 @@ class NochiApp:
                 )
         if media_playing and not self._is_open and not self._animating:
             if self._media_eq_job is None and self._alive:
-                self._media_eq_job = self.root.after(55, self._media_eq_tick)
+                # 66ms = exact 4-frame cadence on 60Hz displays (15fps, zero judder)
+                self._media_eq_job = self.root.after(66, self._media_eq_tick)
         elif self._media_eq_job is not None:
             try:
                 self.root.after_cancel(self._media_eq_job)
             except Exception:
                 pass
             self._media_eq_job = None
+
+    def _fetch_queue_thumb_async(self, url):
+        if not url or url in self._queue_thumb_bytes or url in self._queue_thumb_inflight:
+            return
+        try:
+            from urllib.parse import urlparse
+            host = (urlparse(url).hostname or "").lower()
+        except Exception:
+            return
+        allowed_hosts = (
+            "i.ytimg.com", "i9.ytimg.com", "yt3.ggpht.com",
+            "lh3.googleusercontent.com", "i.scdn.co",
+            "i1.sndcdn.com", "i2.sndcdn.com", "i3.sndcdn.com", "i4.sndcdn.com",
+        )
+        if host not in allowed_hosts and not host.endswith(".sndcdn.com") and not host.endswith(".ytimg.com"):
+            return
+        self._queue_thumb_inflight.add(url)
+
+        def _worker():
+            data = b""
+            try:
+                import urllib.request
+                req = urllib.request.Request(url, headers={"User-Agent": "Nochi/1.0"})
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    data = resp.read(256 * 1024)
+            except Exception:
+                data = b""
+
+            def _apply():
+                self._queue_thumb_inflight.discard(url)
+                if len(self._queue_thumb_bytes) > 64:
+                    self._queue_thumb_bytes.clear()
+                self._queue_thumb_bytes[url] = data
+                if data and self._alive and self._is_open and not self._animating:
+                    if self._wing_open.get("media"):
+                        try:
+                            self._render_wing("media")
+                        except Exception:
+                            pass
+                    elif self.active_tab == "media":
+                        try:
+                            self._render()
+                        except Exception:
+                            pass
+
+            try:
+                if self._alive:
+                    self.root.after(0, _apply)
+            except Exception:
+                self._queue_thumb_inflight.discard(url)
+
+        threading.Thread(target=_worker, daemon=True, name="NochiQThumb").start()
 
     def _media_eq_tick(self):
         self._media_eq_job = None
@@ -1490,9 +1576,9 @@ class NochiApp:
         for side in ("media", "cfg"):
             self._hide_wing_immediate(side)
 
-    def _render_media_wing_content(self, W, pad):
+    def _render_media_wing_content(self, W, pad, max_h):
         return self._render_media_page(
-            8, W, pad, ox=0, page_tag="wing_media", register_hb=True, is_wing=True,
+            8, W, pad, ox=0, page_tag="wing_media", register_hb=True, is_wing=True, max_h=max_h,
         )
 
     def _render_cfg_wing_content(self, W, pad):
@@ -1556,15 +1642,19 @@ class NochiApp:
             wing.canvas.configure(bg=p["bg"])
             wing.canvas.delete("all")
             if side == "media":
-                end_y = self._render_media_wing_content(W, pad)
+                end_y = self._render_media_wing_content(W, pad, mh)
             else:
                 end_y = self._render_cfg_wing_content(W, pad)
-            target_h = max(int(end_y), int(g.get("main_h", self._canvas_h)))
+            target_h = int(end_y)
+            if side == "cfg":
+                target_h = max(target_h, int(g.get("main_h", self._canvas_h)))
             wing_h = max(120, min(target_h, mh))
             wing.width = W
             wing.height = wing_h
             wing.canvas.config(width=W, height=wing_h)
-            bg_rect = wing.canvas.create_rectangle(0, 0, W, wing_h, fill=p["bg"], outline="")
+            scroll_h = max(wing_h, int(end_y))
+            wing.canvas.config(scrollregion=(0, 0, W, scroll_h))
+            bg_rect = wing.canvas.create_rectangle(0, 0, W, scroll_h, fill=p["bg"], outline="")
             wing.canvas.tag_lower(bg_rect)
             wing.slider_box = self._slider_box
             wing.vol_slider_box = self._vol_slider_box
@@ -2609,14 +2699,23 @@ class NochiApp:
                 if self._drag_target == "vol" and self._media_data:
                     merged_md["vol"] = self._media_data.get("vol", merged_md["vol"])
                     merged_md["muted"] = self._media_data.get("muted", merged_md["muted"])
-                prev_playing = (self._media_data or {}).get("status") == "playing"
+                prev_md = self._media_data or {}
+                prev_playing = prev_md.get("status") == "playing"
+                cfg_media_changed = any(prev_md.get(key) != merged_md.get(key) for key in (
+                    "session_items", "sessions", "session_index", "bridge_connected", "bridge_update_required",
+                ))
+                if self._bridge_setup_msg and time.monotonic() >= self._bridge_setup_until:
+                    self._bridge_setup_msg = ""
+                    cfg_media_changed = True
                 self._media_data = merged_md
                 new_playing = merged_md.get("status") == "playing"
                 if self._is_open and not self._animating and not self._slide_busy:
-                    if self.active_tab == "media":
+                    if self.active_tab == "media" or (cfg_media_changed and self.active_tab == "cfg"):
                         self._render()
                     if self._wing_open.get("media"):
                         self._render_wing("media")
+                    if cfg_media_changed and self._wing_open.get("cfg"):
+                        self._render_wing("cfg")
                 elif self._animating or self._slide_busy:
                     self._dirty_while_anim = True
                 elif not self._is_open and (prev_playing != new_playing or new_playing):
@@ -3391,7 +3490,7 @@ class NochiApp:
         if self.current_pass:
             self.pass_history = ([self.current_pass] + self.pass_history)[:3]
         self.current_pass = p
-        self._copy_to_clipboard(p, sensitive=True)
+        self._copy_to_clipboard(p, sensitive=False)
         self._copy_status = "COPIED"
         self._copy_until  = time.monotonic() + 2.0
         if self._is_open:
@@ -3562,8 +3661,14 @@ class NochiApp:
         c.create_image(x1, y2 - cs + 1, image=bl, anchor="nw", **kw)
         c.create_image(x2 - cs + 1, y2 - cs + 1, image=br, anchor="nw", **kw)
 
+    def _draw_media_glyph(self, kind, size, cx, cy, fg, bg, tags=None):
+        glyph = get_media_glyph_photo(kind, size, fg, bg)
+        self._photo_refs.append(glyph)
+        self.canvas.create_image(cx, cy, image=glyph, tags=tags or ())
+
     def _draw_btn(self, x1, y1, x2, y2, text, action, active=False, font=None, muted=False, r=6, parent_bg=None,
-                  bg_override=None, fg_override=None, outline_override=None, tags=None, register_hb=True):
+                  bg_override=None, fg_override=None, outline_override=None, tags=None, register_hb=True,
+                  glyph=None):
         p = self.pal
         fill = bg_override if bg_override is not None else (p["accent"] if active else p["btn"])
         fg   = fg_override if fg_override is not None else (p["accent_fg"] if active else (p["muted"] if muted else p["text"]))
@@ -3574,52 +3679,24 @@ class NochiApp:
         self._photo_refs.append(ph)
         kw = {"tags": tags} if tags else {}
         self.canvas.create_image(ix1, iy1, image=ph, anchor="nw", **kw)
-        btn_font = font or self._f_ui(8)
-        avail_w = max(8, ix2 - ix1 - 6)
-        if isinstance(btn_font, (tuple, list)) and len(btn_font) >= 2:
-            fam = btn_font[0]
-            px = self._to_px_size(btn_font[1])
-            rest = tuple(btn_font[2:])
-            cand_font = (fam, px, *rest)
-            while abs(px) > 8 and self._measure_text(cand_font, text) > avail_w:
-                px += 1
-                cand_font = (fam, px, *rest)
-            btn_font = cand_font
         cx = (ix1 + ix2) / 2
         cy = (iy1 + iy2) / 2
-        self.canvas.create_text(cx, cy, text=text, fill=fg,
-                                font=btn_font, anchor="center", **kw)
-        if register_hb:
-            self._hb(ix1, iy1, ix2, iy2, action)
-
-    def _draw_glyph_btn(self, x1, y1, x2, y2, kind, fallback_txt, action, active=False, r=8,
-                        parent_bg=None, glyph_size=16, bg_override=None, fg_override=None,
-                        outline_override=None, tags=None, register_hb=True):
-        p = self.pal
-        fill = bg_override if bg_override is not None else (p["accent"] if active else p["btn"])
-        fg = fg_override if fg_override is not None else (p["accent_fg"] if active else p["text"])
-        outline = outline_override if outline_override is not None else ("" if active else p["border"])
-        ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
-        bw, bh = max(4, ix2 - ix1 + 1), max(4, iy2 - iy1 + 1)
-        ph = get_rrect_photo(bw, bh, r, parent_bg or p["bg"], fill, outline)
-        self._photo_refs.append(ph)
-        kw = {"tags": tags} if tags else {}
-        self.canvas.create_image(ix1, iy1, image=ph, anchor="nw", **kw)
-        cx = (ix1 + ix2) / 2.0
-        cy = (iy1 + iy2) / 2.0
-        gph = None
-        glyph_fn = get_media_glyph_photo or getattr(nochi_ui, "get_media_glyph_photo", None)
-        if callable(glyph_fn):
-            try:
-                gph = glyph_fn(kind, int(glyph_size), fg, fill)
-            except Exception:
-                gph = None
-        if gph is not None:
-            self._photo_refs.append(gph)
-            self.canvas.create_image(cx, cy, image=gph, anchor="center", **kw)
+        if glyph:
+            self._draw_media_glyph(glyph, 16, cx, cy, fg, fill, tags)
         else:
-            self.canvas.create_text(cx, cy, text=fallback_txt, fill=fg,
-                                    font=self._f_mono(9), anchor="center", **kw)
+            btn_font = font or self._f_ui(8)
+            avail_w = max(8, ix2 - ix1 - 6)
+            if isinstance(btn_font, (tuple, list)) and len(btn_font) >= 2:
+                fam = btn_font[0]
+                px = self._to_px_size(btn_font[1])
+                rest = tuple(btn_font[2:])
+                cand_font = (fam, px, *rest)
+                while abs(px) > 8 and self._measure_text(cand_font, text) > avail_w:
+                    px += 1
+                    cand_font = (fam, px, *rest)
+                btn_font = cand_font
+            self.canvas.create_text(cx, cy, text=text, fill=fg,
+                                    font=btn_font, anchor="center", **kw)
         if register_hb:
             self._hb(ix1, iy1, ix2, iy2, action)
 
@@ -3635,6 +3712,29 @@ class NochiApp:
             bx2 = int(seg_x2) if i == k - 1 else int(round(seg_x1 + i * (btn_w + gap) + btn_w))
             self._draw_btn(bx1, y1, bx2, y2, text, action, active=active, r=5, font=font,
                            parent_bg=parent_bg, tags=tags, register_hb=register_hb)
+
+    def _draw_switch_row(self, x1, y1, x2, y2, label, is_on, action, font=None, parent_bg=None, tags=None, register_hb=True):
+        p = self.pal
+        self._draw_rrect(x1, y1, x2, y2, 7, parent_bg or p["card"], p["inner"], "", tags=tags)
+        kw = {"tags": tags} if tags else {}
+        cy = (y1 + y2) / 2.0
+        self.canvas.create_text(x1 + 10, cy, text=label, fill=p["text"],
+                                font=font or self._f_ui(8), anchor="w", **kw)
+        sw_w, sw_h = 30, 16
+        sw_x2 = int(round(x2)) - 8
+        sw_x1 = sw_x2 - sw_w
+        sw_y1 = int(round(cy - sw_h / 2.0))
+        trk_col = "#4ade80" if is_on else p["track"]
+        ph = get_rrect_photo(sw_w, sw_h, 8, p["inner"], trk_col, "")
+        self._photo_refs.append(ph)
+        self.canvas.create_image(sw_x1, sw_y1, image=ph, anchor="nw", **kw)
+        knob_col = "#08120c" if is_on else p["muted"]
+        kph = get_dot_photo(12, trk_col, knob_col, "")
+        self._photo_refs.append(kph)
+        kx = (sw_x2 - 8) if is_on else (sw_x1 + 8)
+        self.canvas.create_image(kx, cy, image=kph, anchor="center", **kw)
+        if register_hb:
+            self._hb(x1, y1, x2, y2, action)
 
     def _draw_quota_sb_thumb(self):
         if not self._quota_sb_geom or self._quota_max_scroll <= 0:
@@ -3657,6 +3757,8 @@ class NochiApp:
             return short_label
         if str(qr.get("provider") or "").lower() == "codex":
             return "codex"
+        if str(qr.get("provider") or "").lower() == "opencode":
+            return "opencode"
         slot_num = qr.get("slot_num")
         if slot_num is None:
             digits = "".join(ch for ch in str(qr.get("label") or "") if ch.isdigit())
@@ -3674,9 +3776,11 @@ class NochiApp:
                 continue
             has_claude = card.get("has_claude", "cl_w" in card)
             keys = ("gem_w", "gem_5h", "cl_w", "cl_5h") if has_claude else ("gem_w", "gem_5h")
+            gem_week_empty = "gem_w" in card and round(float(card.get("gem_w", 0)) * 100) <= 0
             cl_week_empty = has_claude and round(float(card.get("cl_w", 0)) * 100) <= 0
             score = sum(
-                0.0 if (cl_week_empty and key == "cl_5h") else card.get(key, 0)
+                0.0 if ((gem_week_empty and key == "gem_5h") or (cl_week_empty and key == "cl_5h"))
+                else card.get(key, 0)
                 for key in keys
             ) / len(keys)
             rank = (has_claude, score)
@@ -3722,13 +3826,14 @@ class NochiApp:
         p = self.pal
         kw = {"tags": tags} if tags else {}
         sub_w = qx2 - qx1
-        border_col = p["accent"] if is_best else p["border"]
-        self._draw_rrect(qx1, qy1, qx2, qy2, 8, p["card"], p["inner"], border_col,
+        border_col = "#2f384c" if is_best else ""
+        self._draw_rrect(qx1, qy1, qx2, qy2, 12, p["card"], p["inner"], border_col,
                          target_c=target_c, photo_refs=photo_refs, tags=tags)
 
         prov_low = str(qr.get("provider") or "").lower()
         is_codex = (prov_low == "codex")
         is_claude = prov_low in ("claudeagent", "claude")
+        is_opencode = (prov_low == "opencode")
         is_pool = qr.get("is_starter_pool", False)
         slot_lbl = self._quota_card_label(qr, idx)
 
@@ -3736,6 +3841,8 @@ class NochiApp:
             logo_fn = get_codex_logo_photo or getattr(nochi_ui, "get_codex_logo_photo", None)
         elif is_claude:
             logo_fn = get_claude_logo_photo or getattr(nochi_ui, "get_claude_logo_photo", None)
+        elif is_opencode:
+            logo_fn = get_opencode_logo_photo or getattr(nochi_ui, "get_opencode_logo_photo", None)
         else:
             logo_fn = get_agy_logo_photo or getattr(nochi_ui, "get_agy_logo_photo", None)
         has_logo = False
@@ -3753,6 +3860,20 @@ class NochiApp:
             best_font = self._f_ui(8)
             badges.append((bx_r, best_txt, p["accent"], best_font))
             bx_r -= (self._measure_text(best_font, best_txt) + 6)
+        if is_opencode and "error" not in qr:
+            oc_mode_b = str(qr.get("oc_mode") or "free").lower()
+            oc_badge_font = self._f_ui(7)
+            if oc_mode_b == "free":
+                if qr.get("oc_limited"):
+                    oc_b_txt, oc_b_col = "LIMIT", p["err"]
+                else:
+                    oc_b_txt, oc_b_col = "FREE", "#4ade80"
+            elif oc_mode_b == "go":
+                oc_b_txt, oc_b_col = "GO", p["accent"]
+            else:
+                oc_b_txt, oc_b_col = "BUD", p["accent"]
+            badges.append((bx_r, oc_b_txt, oc_b_col, oc_badge_font))
+            bx_r -= (self._measure_text(oc_badge_font, oc_b_txt) + 6)
         if is_new:
             new_font = self._f_ui(7)
             badges.append((bx_r, "NEW", "#4ade80", new_font))
@@ -3785,6 +3906,8 @@ class NochiApp:
             cdx_rst = qr.get("cdx_rst") or qr.get("gem_rst") or "--"
             cdx_5h = qr.get("cdx_5h", qr.get("gem_5h", 0))
             cdx_5h_rst = qr.get("cdx_5h_rst") or qr.get("gem_5h_rst") or "--"
+            if ("cdx_w" in qr or "gem_w" in qr) and round(cdx_w * 100) <= 0:
+                cdx_5h = 0.0
             q_cells = [
                 (cdx_w, "CDX-W", cdx_rst),
                 (cdx_5h, "CDX-D", cdx_5h_rst),
@@ -3798,10 +3921,49 @@ class NochiApp:
                 )
                 if key in qr
             ]
+        elif is_opencode:
+            oc_mode = str(qr.get("oc_mode") or "free").lower()
+            s24 = int(qr.get("oc_24h_steps") or 0)
+            t24 = fmt_tokens_short(qr.get("oc_24h_tokens") or 0)
+            s7 = int(qr.get("oc_7d_steps") or 0)
+            t7 = fmt_tokens_short(qr.get("oc_7d_tokens") or 0)
+            sub24 = f"{s24}r {t24}" if s24 > 0 else "0 req"
+            sub7 = f"{s7}r {t7}" if s7 > 0 else "0 req"
+            if oc_mode == "go":
+                q_cells = [
+                    (qr[key], label, qr.get(reset) or "--")
+                    for key, label, reset in (
+                        ("oc_m", "OC-M", "oc_m_rst"),
+                        ("oc_w", "OC-W", "oc_w_rst"),
+                        ("oc_5h", "OC-5H", "oc_5h_rst"),
+                    )
+                    if key in qr
+                ]
+            elif oc_mode == "budget" and "oc_bud" in qr:
+                bud_sub = qr.get("oc_bud_rst") or (
+                    "$%.1f/$%.0f" % (float(qr.get("oc_bud_spent") or 0.0), float(qr.get("oc_bud_limit") or 0.0))
+                )
+                q_cells = [
+                    (qr["oc_bud"], "OC-BUD", bud_sub),
+                    ({"pi": 0, "track": p["track"], "fg": p["track"], "center": "24H", "num_col": p["muted"]}, "OC-24H", sub24),
+                ]
+            else:
+                if qr.get("oc_limited"):
+                    c1_spec = {"pi": 0, "track": p["err"], "fg": p["err"], "center": "LIM", "num_col": p["err"]}
+                else:
+                    c1_spec = {"pi": 100, "track": p["track"], "fg": "#4ade80", "center": "OK", "num_col": "#4ade80"}
+                c2_spec = {"pi": 0, "track": p["track"], "fg": p["track"], "center": "7D", "num_col": p["muted"]}
+                q_cells = [
+                    (c1_spec, "OC-24H", sub24),
+                    (c2_spec, "OC-7D", sub7),
+                ]
         else:
-            q_cells = [(qr.get("gem_w", 0), "AGY-W", qr.get("gem_rst") or "--")]
+            gem_w = qr.get("gem_w", 0)
+            q_cells = [(gem_w, "AGY-W", qr.get("gem_rst") or "--")]
             if not qr.get("weekly_only"):
-                q_cells.append((qr.get("gem_5h", 0), "AGY-D", qr.get("gem_5h_rst") or "--"))
+                if qr.get("has_5h", True):
+                    gem_5h = 0.0 if ("gem_w" in qr and round(float(gem_w) * 100) <= 0) else qr.get("gem_5h", 0)
+                    q_cells.append((gem_5h, "AGY-D", qr.get("gem_5h_rst") or "--"))
                 if qr.get("has_claude", True):
                     cl_w = qr.get("cl_w", 0)
                     cl_5h = 0.0 if round(float(cl_w) * 100) <= 0 else qr.get("cl_5h", 0)
@@ -3843,12 +4005,20 @@ class NochiApp:
                 rcx = cx0 + ring_d / 2.0
                 rcy = qgy + 20
                 tx = cx0 + ring_d + (8 if is_full_row else 5)
-                pi, track_col, qcol, num_col = self._quota_ring_style(frac, p)
+                if isinstance(frac, dict):
+                    pi = int(frac.get("pi", 0))
+                    track_col = frac.get("track", p["track"])
+                    qcol = frac.get("fg", p["accent"])
+                    num_col = frac.get("num_col", p["text"])
+                    center_txt = frac.get("center", "")
+                else:
+                    pi, track_col, qcol, num_col = self._quota_ring_style(frac, p)
+                    center_txt = str(pi) if pi < 100 else ""
                 rph = get_ring_photo(pi, ring_d, 3, p["inner"], track_col, qcol)
                 photo_refs.append(rph)
                 target_c.create_image(rcx, rcy, image=rph, **kw)
-                if pi < 100:
-                    target_c.create_text(rcx, rcy, text=str(pi), fill=num_col, font=ring_font, **kw)
+                if center_txt:
+                    target_c.create_text(rcx, rcy, text=center_txt, fill=num_col, font=ring_font, **kw)
                 target_c.create_text(tx, qgy + 12, text=qt, anchor="w",
                                      fill=p["text"], font=qt_font, **kw)
                 target_c.create_text(tx, qgy + 28, text=qs, anchor="w",
@@ -3863,15 +4033,23 @@ class NochiApp:
                 row, col = divmod(qi, cols)
                 cx = qx1 + 6 + (col + 0.5) * col_w
                 row_y = qy1 + row * _QUOTA_COMPACT_ROW_H
-                pi, track_col, qcol, num_col = self._quota_ring_style(frac, p)
+                if isinstance(frac, dict):
+                    pi = int(frac.get("pi", 0))
+                    track_col = frac.get("track", p["track"])
+                    qcol = frac.get("fg", p["accent"])
+                    num_col = frac.get("num_col", p["text"])
+                    center_txt = frac.get("center", "")
+                else:
+                    pi, track_col, qcol, num_col = self._quota_ring_style(frac, p)
+                    center_txt = str(pi) if pi < 100 else ""
                 rph = get_ring_photo(pi, 26, 3, p["inner"], track_col, qcol)
                 photo_refs.append(rph)
                 shown_label = self._fit_quota_label(qt, qt_font, col_w - 6) if is_pool else qt
                 target_c.create_text(cx, row_y + 26, text=shown_label, anchor="center",
                                      fill=p["text"], font=qt_font, **kw)
                 target_c.create_image(cx, row_y + 47, image=rph, **kw)
-                if pi < 100:
-                    target_c.create_text(cx, row_y + 47, text=str(pi), anchor="center",
+                if center_txt:
+                    target_c.create_text(cx, row_y + 47, text=center_txt, anchor="center",
                                          fill=num_col, font=ring_font, **kw)
                 target_c.create_text(cx, row_y + 67, text=qs, anchor="center",
                                      fill=p["muted"], font=qs_font, **kw)
@@ -3965,56 +4143,61 @@ class NochiApp:
         by1 = y0 + (hdr_h - bh) // 2
         by2 = by1 + bh
 
-        # Left ear: [MEDIA] (or [MEDIA >] when open) + network speed
+        # Left ear: media shortcut and current network speeds.
         net_x = pad + 4
         if self.show_media:
-            if media_wing_open:
-                med_lbl = "MED>" if compact_hdr else "MEDIA >"
-            else:
-                med_lbl = "MED" if compact_hdr else "MEDIA"
-
             def _toggle_media_wing():
                 self._toggle_wing("media", animate=True)
 
             self._draw_btn(
-                pad, by1, pad + sym_w, by2, med_lbl, _toggle_media_wing,
-                active=media_active, r=5, font=self._f_mono(8),
+                pad, by1, pad + sym_w, by2, "", _toggle_media_wing,
+                active=media_active, r=10, glyph="music_note",
                 muted=(not media_active), tags="hdr", register_hb=register_hb,
+                bg_override=(p["btn_hover"] if media_active else None),
+                fg_override=(p["text"] if media_active else None),
+                outline_override=(p["muted"] if media_active else None),
             )
             net_x = pad + sym_w + 8
 
         dn_s = fmt_speed(self.sys_data.get("dn", 0))
         up_s = fmt_speed(self.sys_data.get("up", 0))
-        avail_net_w = max(20, (pill_x1 - 8) - net_x)
+        icon_size, icon_gap, net_gap = 14, 2, 8
+        net_end = pill_x1 - 8
+        net_y = y0 + hdr_h // 2
         net_font = self._f_mono(9 if W > 530 else 8)
-        net_txt = f"\u2193 {dn_s}  \u2191 {up_s}"
-        if self._measure_text(net_font, net_txt) > avail_net_w:
+        if (self._measure_text(net_font, dn_s) + self._measure_text(net_font, up_s)
+                + 2 * (icon_size + icon_gap) + net_gap > net_end - net_x):
             net_font = self._f_mono(-10)
-            net_txt = f"\u2193{dn_s} \u2191{up_s}"
-        if self._measure_text(net_font, net_txt) > avail_net_w:
-            net_txt = f"\u2193{dn_s}"
-        c.create_text(net_x, y0 + hdr_h // 2, text=net_txt,
-                      fill=p["muted"], font=net_font, anchor="w", tags="hdr")
+        for kind, speed in (("download", dn_s), ("upload", up_s)):
+            label_x = net_x + icon_size + icon_gap
+            label_end = label_x + self._measure_text(net_font, speed)
+            if label_end > net_end:
+                break
+            self._draw_media_glyph(kind, icon_size, net_x + icon_size / 2, net_y, p["muted"], p["bg"], "hdr")
+            c.create_text(label_x, net_y, text=speed, fill=p["muted"], font=net_font, anchor="w", tags="hdr")
+            net_x = label_end + net_gap
 
-        # Right ear: [^] (6px left of CFG) + [CFG] flush right (symmetric with MEDIA)
+        # Right ear: collapse and settings.
         cfg_x2 = W - pad
         cfg_x1 = cfg_x2 - sym_w
-        cfg_lbl = ("<CFG" if compact_hdr else "< CFG") if cfg_wing_open else "CFG"
 
         def _toggle_cfg_wing():
             self._cfg_open_dd = None
             self._toggle_wing("cfg", animate=True)
 
         self._draw_btn(
-            cfg_x1, by1, cfg_x2, by2, cfg_lbl, _toggle_cfg_wing,
-            active=cfg_active, r=5, font=self._f_mono(8), muted=(not cfg_active),
+            cfg_x1, by1, cfg_x2, by2, "", _toggle_cfg_wing,
+            active=cfg_active, r=10, glyph="settings", muted=(not cfg_active),
             tags="hdr", register_hb=register_hb,
+            bg_override=(p["btn_hover"] if cfg_active else None),
+            fg_override=(p["text"] if cfg_active else None),
+            outline_override=(p["muted"] if cfg_active else None),
         )
         col_x2 = cfg_x1 - 6
         col_x1 = col_x2 - 26
         self._draw_btn(
-            col_x1, by1, col_x2, by2, "^", self.collapse_to_nochi,
-            r=5, font=self._f_mono(9), muted=True, tags="hdr", register_hb=register_hb,
+            col_x1, by1, col_x2, by2, "", self.collapse_to_nochi,
+            r=10, glyph="up", muted=True, tags="hdr", register_hb=register_hb,
         )
 
     def _render_page_by_name(self, tab_name, y, W, pad, ox=0, page_tag="page_cur", sliding=False, register_hb=True):
@@ -4035,7 +4218,7 @@ class NochiApp:
         # ===========================================================
         # CARD 1: BEHAVIOR TOGGLES (Keep Open / Hover / Startup / Displays)
         # ===========================================================
-        beh_h = 84
+        beh_h = 140
         self._draw_rrect(ox + pad, y, ox + W - pad, y + beh_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
         c.create_text(ox + pad + 10, y + 14, text="SETTINGS", fill=p["text"], font=self._f_ui(9), anchor="w", **kw)
 
@@ -4043,14 +4226,14 @@ class NochiApp:
         if is_wing:
             self._draw_btn(
                 hdr_rx - 22, y + 4, hdr_rx, y + 22,
-                "<", lambda: self._set_wing_open("cfg", False, animate=True),
-                r=4, font=self._f_mono(8), muted=True, parent_bg=p["card"],
+                "", lambda: self._set_wing_open("cfg", False, animate=True),
+                r=4, glyph="left", muted=True, parent_bg=p["card"],
                 tags=page_tag, register_hb=register_hb,
             )
             hdr_rx -= 26
         self._draw_btn(
-            hdr_rx - 66, y + 4, hdr_rx, y + 22,
-            "\u00d7 Quit", self._quit, r=4, font=self._f_ui(7),
+            hdr_rx - 24, y + 4, hdr_rx, y + 22,
+            "", self._quit, r=4, glyph="power",
             parent_bg=p["card"], bg_override=p["inner"], fg_override=p["err"], outline_override=p["err"],
             tags=page_tag, register_hb=register_hb,
         )
@@ -4085,14 +4268,15 @@ class NochiApp:
 
         bx1 = ox + pad + 8
         bx2 = ox + W - pad - 8
-        self._draw_seg_row(bx1, bx2, y + 28, y + 51, [
-            ("Keep Open: ON" if self.pinned else "Keep Open: OFF", _tog_pin, self.pinned),
-            ("Hover: ON" if self.hover_open else "Hover: OFF", _tog_hover, self.hover_open),
-        ], font=seg_font, parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
-        self._draw_seg_row(bx1, bx2, y + 55, y + 78, [
-            ("Startup: ON" if self.autostart else "Startup: OFF", _tog_auto, self.autostart),
-            ("Displays: All" if self.all_monitors else "Displays: Primary", _tog_allmon, self.all_monitors),
-        ], font=seg_font, parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
+        for i, (lbl, st, act) in enumerate([
+            ("Keep Open", self.pinned, _tog_pin),
+            ("Open on Hover", self.hover_open, _tog_hover),
+            ("Start with PC", self.autostart, _tog_auto),
+            ("All Displays", self.all_monitors, _tog_allmon),
+        ]):
+            ry1 = y + 28 + i * 27
+            self._draw_switch_row(bx1, ry1, bx2, ry1 + 23, lbl, st, act, font=seg_font,
+                                  parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
 
         y += beh_h + 6
 
@@ -4183,11 +4367,8 @@ class NochiApp:
                 text=self._truncate_text(dd_cur, dd_font, max(40, (dd_x2 - dd_x1) - 24)),
                 fill=p["text"], font=dd_font, anchor="w", **kw,
             )
-            c.create_text(
-                dd_x2 - 8, (ry1 + ry2) // 2,
-                text="^" if is_open_dd else "v",
-                fill=p["accent"] if is_open_dd else p["muted"], font=self._f_mono(8), anchor="e", **kw,
-            )
+            self._draw_media_glyph("up" if is_open_dd else "down", 14, dd_x2 - 13, (ry1 + ry2) // 2,
+                                   p["accent"] if is_open_dd else p["muted"], p["inner"], page_tag)
             if register_hb:
                 def _toggle_dd(k=dd_key):
                     self._cfg_open_dd = None if self._cfg_open_dd == k else k
@@ -4271,6 +4452,8 @@ class NochiApp:
         ], font=seg_font, parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
 
         y += mod_h + 6
+        if self.show_media:
+            y = self._render_media_settings(y, W, pad, ox, page_tag, register_hb)
 
         # ===========================================================
         # CARD 4: QUICK ACTIONS & SHORTCUTS
@@ -4338,7 +4521,66 @@ class NochiApp:
 
         return y
 
-    def _render_media_page(self, y, W, pad, ox=0, page_tag="page_cur", register_hb=True, is_wing=False):
+    def _render_media_settings(self, y, W, pad, ox, page_tag, register_hb):
+        p = self.pal
+        c = self.canvas
+        md = self._media_data or _DEFAULT_MEDIA_DATA
+        sessions = md.get("session_items") or [
+            {"index": i, "app_name": name, "active": i == md.get("session_index", 0)}
+            for i, name in enumerate(md.get("sessions") or [])
+        ]
+        connected = bool(md.get("bridge_connected"))
+        update_required = bool(md.get("bridge_update_required"))
+        if update_required:
+            bridge_status = "Reload required"
+        elif connected:
+            bridge_status = "Connected"
+        elif any(all(os.path.isfile(os.path.join(path, fn)) for fn in _BROWSER_BRIDGE_FILES)
+                 for path in self._yarc_bridge_paths()):
+            bridge_status = "Installed in Y-Arc"
+        else:
+            bridge_status = "No signal"
+        feedback = self._bridge_setup_msg if time.monotonic() < self._bridge_setup_until else ""
+        x1, x2 = ox + pad, ox + W - pad
+        kw = {"tags": page_tag}
+        card_h = 39 + (24 if feedback else 0) + (22 + 27 * len(sessions) if sessions else 0)
+        self._draw_rrect(x1, y, x2, y + card_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
+        c.create_text(x1 + 10, y + 17, text=f"Browser Bridge - {bridge_status}", anchor="w",
+                      fill=p["text"], font=self._f_ui(8), **kw)
+        self._draw_btn(x2 - 70, y + 5, x2 - 8, y + 29, "Setup", self._auto_setup_bridge,
+                       r=8, active=update_required or not connected, font=self._f_ui(8), parent_bg=p["card"],
+                       tags=page_tag, register_hb=register_hb)
+
+        row_y = y + 35
+        if feedback:
+            font = self._f_ui(8)
+            c.create_text(x1 + 10, row_y + 8, anchor="w", fill=p["muted"], font=font,
+                          text=self._truncate_text(feedback, font, W - 2 * pad - 20), **kw)
+            row_y += 24
+        if sessions:
+            c.create_text(x1 + 10, row_y + 8, text="ACTIVE SOURCES", anchor="w",
+                          fill=p["muted"], font=self._f_ui(8), **kw)
+            row_y += 20
+        for item in sessions:
+            active = bool(item.get("active"))
+            name = str(item.get("app_name") or "Media")
+            title = str(item.get("title") or "").strip()
+            label = f"{name}: {title}" if title else name
+            font = self._f_ui(8)
+            self._draw_rrect(x1 + 8, row_y, x2 - 8, row_y + 24, 8, p["card"],
+                             p["btn"] if active else p["inner"], "", tags=page_tag)
+            c.create_text(x1 + 16, row_y + 12, anchor="w", fill=p["text"], font=font,
+                          text=self._truncate_text(label, font, W - 2 * pad - (87 if active else 32)), **kw)
+            if active:
+                c.create_text(x2 - 16, row_y + 12, text="ACTIVE", anchor="e",
+                              fill=p["muted"], font=self._f_mono(7), **kw)
+            elif register_hb:
+                self._hb(x1 + 8, row_y, x2 - 8, row_y + 24,
+                         lambda idx=int(item.get("index", 0)): self._media_action("select_session", idx))
+            row_y += 27
+        return y + card_h + 6
+
+    def _render_media_page(self, y, W, pad, ox=0, page_tag="page_cur", register_hb=True, is_wing=False, max_h=None):
         """Dedicated MEDIA view (Left Companion Wing or narrow-screen fallback tab)."""
         c = self.canvas
         p = self.pal
@@ -4348,61 +4590,44 @@ class NochiApp:
         has_media = bool(md.get("has_media"))
         status = str(md.get("status") or "idle").lower()
         app_name = str(md.get("app_name") or "").strip()
-        session_count = int(md.get("session_count") or 0)
-        session_index = int(md.get("session_index") or 0)
 
         # ===========================================================
-        # CARD 1: NOW PLAYING
+        # CARD 1: NOW PLAYING (Clean pure timeline, 60Hz-safe)
         # ===========================================================
-        np_h = 166
+        np_h = 182
         self._draw_rrect(ox + pad, y, ox + W - pad, y + np_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
         card1_title = "NOW PLAYING" if is_wing else "MULTIMEDIA"
-        c.create_text(ox + pad + 10, y + 13, text=card1_title, fill=p["text"], font=self._f_ui(9), anchor="w", **kw)
+        c.create_text(ox + pad + 10, y + 14, text=card1_title, fill=p["text"], font=self._f_ui(9), anchor="w", **kw)
 
-        if status == "playing":
-            st_lbl, st_col = "PLAYING", "#4ade80"
-        elif status == "paused":
-            st_lbl, st_col = "PAUSED", p["warn"]
+        is_playing = (status == "playing")
+        is_paused = (status == "paused")
+        if is_playing:
+            st_lbl, st_col, st_bg = "PLAYING", "#4ade80", "#0f2419"
+        elif is_paused:
+            st_lbl, st_col, st_bg = "PAUSED", p["warn"], "#241d10"
         else:
-            st_lbl, st_col = "IDLE", p["muted"]
+            st_lbl, st_col, st_bg = "IDLE", p["muted"], p["inner"]
 
-        st_font = self._f_mono(8)
+        st_font = self._f_mono(7)
         hdr_rx = ox + W - pad - 8
         if is_wing:
             self._draw_btn(
-                hdr_rx - 22, y + 4, hdr_rx, y + 22, ">",
+                hdr_rx - 22, y + 5, hdr_rx, y + 23, "",
                 lambda: self._set_wing_open("media", False, animate=True),
-                r=4, font=self._f_mono(8), muted=True, parent_bg=p["card"],
+                r=6, glyph="right", muted=True, parent_bg=p["card"],
                 tags=page_tag, register_hb=register_hb,
             )
             hdr_rx -= 28
 
-        if session_count > 1:
-            short_app = self._truncate_text(app_name or "Source", self._f_mono(7), 70)
-            sw_lbl = f"< {short_app} ({session_index + 1}/{session_count}) >"
-            sw_w = max(84, min(150, self._measure_text(self._f_mono(7), sw_lbl) + 14))
-            sw_x2 = hdr_rx
-            sw_x1 = sw_x2 - sw_w
-            self._draw_btn(
-                sw_x1, y + 4, sw_x2, y + 22, sw_lbl,
-                lambda: self._media_action("cycle_session", 1),
-                r=4, font=self._f_mono(7), parent_bg=p["card"],
-                tags=page_tag, register_hb=register_hb,
-            )
-            c.create_text(sw_x1 - 6, y + 13, text=st_lbl, fill=st_col, font=st_font, anchor="e", **kw)
-        else:
-            c.create_text(hdr_rx, y + 13, text=st_lbl, fill=st_col, font=st_font, anchor="e", **kw)
-            if app_name:
-                st_w = self._measure_text(st_font, st_lbl)
-                app_max_w = max(40, (hdr_rx - (ox + pad + 105)) - st_w)
-                app_disp = self._truncate_text(app_name, st_font, app_max_w)
-                if app_disp:
-                    c.create_text(hdr_rx - st_w - 8, y + 13, text=app_disp, fill=p["muted"], font=st_font, anchor="e", **kw)
+        st_pill_w = max(44, self._measure_text(st_font, st_lbl) + 14)
+        self._draw_rrect(hdr_rx - st_pill_w, y + 6, hdr_rx, y + 22, 8, p["card"], st_bg, "", tags=page_tag)
+        c.create_text(hdr_rx - st_pill_w / 2.0, y + 14, text=st_lbl, fill=st_col, font=st_font, anchor="center", **kw)
 
-        # Album art (56x56 in narrow wing, 64x64 otherwise) on left
-        art_sz = 56 if (is_wing and W <= 360) else 64
+        # Album art (62x62 in wing, 68x68 otherwise) on left
+        art_sz = 62 if (is_wing and W <= 360) else 68
         art_x = ox + pad + 10
-        art_y = y + 28
+        art_y = y + 30
+        art_border = "#285a3a" if is_playing else p["border"]
         art_ph = None
         art_fn = get_album_art_photo or getattr(nochi_ui, "get_album_art_photo", None)
         if callable(art_fn):
@@ -4410,7 +4635,7 @@ class NochiApp:
                 art_ph = art_fn(
                     md.get("thumbnail_bytes"),
                     md.get("thumbnail_key") or "",
-                    art_sz, 8, p["card"], p["inner"], p["border"],
+                    art_sz, 10, p["card"], p["inner"], art_border,
                 )
             except Exception:
                 art_ph = None
@@ -4418,7 +4643,7 @@ class NochiApp:
             self._photo_refs.append(art_ph)
             c.create_image(art_x, art_y, image=art_ph, anchor="nw", **kw)
         else:
-            self._draw_rrect(art_x, art_y, art_x + art_sz, art_y + art_sz, 8, p["card"], p["inner"], p["border"], tags=page_tag)
+            self._draw_rrect(art_x, art_y, art_x + art_sz, art_y + art_sz, 10, p["card"], p["inner"], art_border, tags=page_tag)
             g_fn = get_media_glyph_photo or getattr(nochi_ui, "get_media_glyph_photo", None)
             g_ph = None
             if callable(g_fn):
@@ -4447,21 +4672,22 @@ class NochiApp:
             title_font = self._f_ui(11, "bold")
             sub_font = self._f_ui(9, "normal")
             c.create_text(
-                meta_x, art_y + 16,
+                meta_x, art_y + 13,
                 text=self._truncate_text(title_raw, title_font, meta_w),
                 fill=p["text"], font=title_font, anchor="w", **kw,
             )
             c.create_text(
-                meta_x, art_y + 38,
+                meta_x, art_y + 33,
                 text=self._truncate_text(sub_raw, sub_font, meta_w),
                 fill=p["muted"], font=sub_font, anchor="w", **kw,
             )
-            if app_name and (artist_raw or album_raw):
-                c.create_text(
-                    meta_x, art_y + 55,
-                    text=self._truncate_text(app_name, self._f_mono(7), meta_w),
-                    fill=p["muted"], font=self._f_mono(7), anchor="w", **kw,
-                )
+            src_lbl = self._truncate_text(app_name or "Media", self._f_mono(7), max(40, meta_w - 14))
+            src_w = min(meta_w, max(44, self._measure_text(self._f_mono(7), src_lbl) + 12))
+            self._draw_rrect(meta_x, art_y + 45, meta_x + src_w, art_y + 61, 6, p["card"], p["inner"], "", tags=page_tag)
+            c.create_text(
+                meta_x + src_w / 2.0, art_y + 53,
+                text=src_lbl, fill=p["muted"], font=self._f_mono(7), anchor="center", **kw,
+            )
         else:
             c.create_text(
                 meta_x, art_y + 20,
@@ -4474,8 +4700,8 @@ class NochiApp:
                 fill=p["muted"], font=self._f_ui(8, "normal"), anchor="w", **kw,
             )
 
-        # Timeline / seek bar
-        tl_y = y + 106
+        # Timeline / seek bar (pure timeline, no fake wave)
+        tl_y = y + 111
         pos_sec = float(md.get("position_sec") or 0.0)
         dur_sec = float(md.get("duration_sec") or 0.0)
         is_live = bool(md.get("is_live")) or (has_media and dur_sec <= 0.0)
@@ -4498,7 +4724,7 @@ class NochiApp:
         elif has_media:
             left_t_str = self._fmt_mmss(pos_sec) if pos_sec > 0.0 else "00:00"
             right_t_str = "LIVE"
-            right_t_col = "#4ade80" if status == "playing" else p["muted"]
+            right_t_col = "#4ade80" if is_playing else p["muted"]
         else:
             left_t_str = "--:--"
             right_t_str = "--:--"
@@ -4512,22 +4738,23 @@ class NochiApp:
         tl_x1 = ox + pad + 10 + max(42, left_tw + 10)
         tl_x2 = ox + W - pad - 10 - max(42, right_tw + 10)
         if tl_x2 > tl_x1 + 20:
-            c.create_line(tl_x1 + 2, tl_y, tl_x2 - 2, tl_y, fill=p["track"], width=5, capstyle=tk.ROUND, **kw)
+            c.create_line(tl_x1 + 2, tl_y, tl_x2 - 2, tl_y, fill=p["track"], width=6, capstyle=tk.ROUND, **kw)
             if has_dur:
                 tl_kx = tl_x1 + tl_frac * (tl_x2 - tl_x1)
                 if tl_kx > tl_x1 + 3:
-                    c.create_line(tl_x1 + 2, tl_y, tl_kx, tl_y, fill=p["accent"], width=5, capstyle=tk.ROUND, **kw)
+                    prog_col = "#4ade80" if is_playing else p["accent"]
+                    c.create_line(tl_x1 + 2, tl_y, tl_kx, tl_y, fill=prog_col, width=6, capstyle=tk.ROUND, **kw)
                 if can_seek:
-                    sk_dot = get_dot_photo(11, p["card"], p["text"], p["border"])
+                    sk_dot = get_dot_photo(13, p["card"], p["text"], p["border"])
                     self._photo_refs.append(sk_dot)
                     c.create_image(tl_kx, tl_y, image=sk_dot, **kw)
                     if register_hb:
-                        self._seek_slider_box = (tl_x1, tl_y - 9, tl_x2, tl_y + 9)
+                        self._seek_slider_box = (tl_x1, tl_y - 10, tl_x2, tl_y + 10)
                 elif register_hb:
                     self._seek_slider_box = None
             elif has_media:
-                bar_col = "#4ade80" if status == "playing" else p["warn"]
-                c.create_line(tl_x1 + 2, tl_y, tl_x2 - 2, tl_y, fill=bar_col, width=4, capstyle=tk.ROUND, **kw)
+                bar_col = "#4ade80" if is_playing else p["warn"]
+                c.create_line(tl_x1 + 2, tl_y, tl_x2 - 2, tl_y, fill=bar_col, width=5, capstyle=tk.ROUND, **kw)
                 if register_hb:
                     self._seek_slider_box = None
             elif register_hb:
@@ -4535,219 +4762,198 @@ class NochiApp:
         elif register_hb:
             self._seek_slider_box = None
 
-        # Centered transport buttons: [PREV]  [PLAY/PAUSE]  [NEXT]
+        # Material Symbols Rounded transport in the shared capsule.
         cx = ox + W // 2
-        ctrl_y1, ctrl_y2 = y + 124, y + 156
-        play_w, side_w, cgap = 58, 44, 12
-        px1 = cx - play_w // 2
-        px2 = px1 + play_w
-        prx2 = px1 - cgap
-        prx1 = prx2 - side_w
-        nx1 = px2 + cgap
-        nx2 = nx1 + side_w
-
-        self._draw_glyph_btn(
-            prx1, ctrl_y1, prx2, ctrl_y2, "prev", "|<",
-            lambda: self._media_action("prev_track"),
-            active=False, r=8, parent_bg=p["card"], glyph_size=15,
-            tags=page_tag, register_hb=register_hb,
-        )
-        is_playing = (status == "playing")
-        self._draw_glyph_btn(
-            px1, ctrl_y1, px2, ctrl_y2, "pause" if is_playing else "play", "||" if is_playing else ">",
-            lambda: self._media_action("play_pause"),
-            active=True, r=9, parent_bg=p["card"], glyph_size=16,
-            tags=page_tag, register_hb=register_hb,
-        )
-        self._draw_glyph_btn(
-            nx1, ctrl_y1, nx2, ctrl_y2, "next", ">|",
-            lambda: self._media_action("next_track"),
-            active=False, r=8, parent_bg=p["card"], glyph_size=15,
-            tags=page_tag, register_hb=register_hb,
-        )
+        cy = y + 150
+        side_w, main_w, hit_h = 44, 52, 44
+        main_left = cx - main_w // 2
+        main_right = main_left + main_w
+        left, right = main_left - side_w, main_right + side_w
+        top, bottom = cy - hit_h // 2, cy + hit_h // 2
+        self._draw_rrect(left - 3, top - 2, right + 3, bottom + 2, 24,
+                         p["card"], p["inner"], "", tags=page_tag)
+        play_bg, play_fg = ("#4ade80", "#08120c") if has_media else (p["accent"], p["accent_fg"])
+        self._draw_rrect(main_left, top, main_right, bottom, 22, p["inner"], play_bg, "", tags=page_tag)
+        for x1, x2, kind, action, fg, bg in (
+            (left, main_left, "prev", "prev_track", p["text"], p["inner"]),
+            (main_left, main_right, "pause" if is_playing else "play", "play_pause", play_fg, play_bg),
+            (main_right, right, "next", "next_track", p["text"], p["inner"]),
+        ):
+            self._draw_media_glyph(kind, 24, (x1 + x2) / 2, cy, fg, bg, page_tag)
+            if register_hb:
+                self._hb(x1, top, x2, bottom, lambda method=action: self._media_action(method))
 
         if register_hb:
             self._vol_slider_box = None
             self._app_vol_sliders = []
+            self._media_list_view = None
 
         y += np_h + 6
 
         # ===========================================================
-        # CARD 2: ACTIVE SOURCES (Switchable SMTC Media Sessions)
+        # CARD 2: UP NEXT / SUGGESTIONS (Browser Bridge w/ Thumbnails)
         # ===========================================================
-        s_items = md.get("session_items") or []
-        if not s_items and md.get("sessions"):
-            s_items = [
-                {
-                    "index": i,
-                    "app_name": str(sn),
-                    "status": status if i == session_index else "idle",
-                    "title": (md.get("title") or "") if i == session_index else "",
-                    "active": (i == session_index),
-                }
-                for i, sn in enumerate(md.get("sessions") or [])
-            ]
-        shown_sessions = s_items[:3]
-        src_row_h = 24
-        src_h = 26 + max(1, len(shown_sessions)) * src_row_h + 6
-        self._draw_rrect(ox + pad, y, ox + W - pad, y + src_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
-        c.create_text(
-            ox + pad + 10, y + 13,
-            text=f"ACTIVE SOURCES ({len(s_items)})",
-            fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
-        )
-        sy = y + 25
-        if shown_sessions:
-            for item in shown_sessions:
-                s_idx = int(item.get("index", 0))
-                s_act = bool(item.get("active"))
-                s_app = str(item.get("app_name") or "Media")
-                s_tit = str(item.get("title") or "").strip()
-                s_st = str(item.get("status") or "idle").lower()
-                self._draw_rrect(
-                    ox + pad + 8, sy, ox + W - pad - 8, sy + 20, 5,
-                    p["card"], p["inner"], p["accent"] if s_act else p["border"], tags=page_tag,
-                )
-                dot_c = "#4ade80" if s_st == "playing" else (p["warn"] if s_st == "paused" else p["muted"])
-                c.create_oval(ox + pad + 15, sy + 7, ox + pad + 21, sy + 13, fill=dot_c, outline="", **kw)
-                row_lbl = f"{s_app}: {s_tit}" if s_tit else s_app
-                c.create_text(
-                    ox + pad + 27, sy + 10,
-                    text=self._truncate_text(row_lbl, self._f_ui(8), max(60, (W - 2 * pad) - 82)),
-                    fill=p["text"] if s_act else p["muted"], font=self._f_ui(8), anchor="w", **kw,
-                )
-                c.create_text(
-                    ox + W - pad - 14, sy + 10,
-                    text="ACTIVE" if s_act else s_st.upper(),
-                    fill=p["accent"] if s_act else p["muted"], font=self._f_mono(7), anchor="e", **kw,
-                )
-                if register_hb and not s_act:
-                    self._hb(
-                        ox + pad + 8, sy, ox + W - pad - 8, sy + 20,
-                        lambda i2=s_idx: self._media_action("select_session", i2),
-                    )
-                sy += src_row_h
-        else:
-            c.create_text(
-                ox + pad + 10, sy + 9,
-                text="No open media sources detected",
-                fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
-            )
-
-        y += src_h + 6
-
-        # ===========================================================
-        # CARD 3: UP NEXT / QUEUE (Browser Bridge) or RECENTLY PLAYED
-        # ===========================================================
-        q_row_h = 26
-        avail_q_h = max(120, int(self._canvas_h) - y - 42)
-        max_q_items = max(6, min(14, avail_q_h // q_row_h))
-        q_items = (md.get("queue") or [])[:max_q_items]
-        if q_items:
-            q_src = str(md.get("bridge_source") or "QUEUE").upper()
-            q_row_h = 26
-            q_h = 26 + len(q_items) * q_row_h + 6
+        queue_items = md.get("queue") or []
+        suggested_items = md.get("suggestions") or []
+        if md.get("bridge_queue_kind") == "suggestions":
+            suggested_items = suggested_items or queue_items
+            queue_items = []
+        lists = {"queue": queue_items, "suggestions": suggested_items}
+        if queue_items or suggested_items:
+            client_id = md.get("bridge_client_id", "")
+            scope = (client_id, md.get("bridge_source"))
+            if register_hb and scope != self._media_list_scope:
+                self._media_list_scope = scope
+                self._media_list_kind = "queue"
+                self._media_list_offsets = {"queue": 0, "suggestions": 0}
+            q_kind = self._media_list_kind
+            if not lists[q_kind]:
+                q_kind = "queue" if queue_items else "suggestions"
+            q_all_items = lists[q_kind]
+            has_tabs = bool(queue_items and suggested_items)
+            q_header_h = 60 if has_tabs else 28
+            q_row_h = 44
+            viewport_h = max_h if max_h is not None else self._canvas_h
+            layout_y = y if is_wing else y + self._scroll_y
+            available_h = viewport_h - layout_y - q_header_h - 16
+            if len(q_all_items) * q_row_h > available_h or len(q_all_items) > 6:
+                available_h -= 28
+            visible_rows = max(1, min(6, available_h // q_row_h, len(q_all_items)))
+            max_offset = len(q_all_items) - visible_rows
+            offset = min(self._media_list_offsets[q_kind], max_offset)
+            q_items = q_all_items[offset:offset + visible_rows]
+            q_src = str(md.get("bridge_source") or "QUEUE").replace("_", " ").upper()
+            hdr_prefix = "SUGGESTED" if q_kind == "suggestions" else "UP NEXT"
+            is_yt = ("youtube" in str(md.get("bridge_source") or "").lower() and "music" not in str(md.get("bridge_source") or "").lower())
+            thumb_w = 44 if is_yt else 32
+            thumb_h = 28 if is_yt else 32
+            q_h = q_header_h + visible_rows * q_row_h + (28 if max_offset else 0) + 6
             self._draw_rrect(ox + pad, y, ox + W - pad, y + q_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
             c.create_text(
-                ox + pad + 10, y + 13,
-                text=f"UP NEXT - {q_src}",
+                ox + pad + 10, y + 14,
+                text=f"{hdr_prefix} - {q_src}",
                 fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
             )
             c.create_text(
-                ox + W - pad - 10, y + 13,
-                text=f"{len(q_items)} TRACKS",
+                ox + W - pad - 10, y + 14,
+                text=f"{offset + 1}-{offset + visible_rows} / {len(q_all_items)}" if max_offset else f"{len(q_all_items)} TRACKS",
                 fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
             )
-            qy = y + 26
+            if has_tabs:
+                self._draw_seg_row(
+                    ox + pad + 8, ox + W - pad - 8, y + 28, y + 52,
+                    [
+                        ("Up Next", lambda: self._select_media_list("queue"), q_kind == "queue"),
+                        ("Suggested", lambda: self._select_media_list("suggestions"), q_kind == "suggestions"),
+                    ],
+                    font=self._f_ui(8), parent_bg=p["card"], tags=page_tag, register_hb=register_hb,
+                )
+            if register_hb:
+                self._media_list_offsets[q_kind] = offset
+                self._media_list_view = (q_kind, ox + pad, y, ox + W - pad, y + q_h, visible_rows, max_offset)
+            qy = y + q_header_h
+            thumb_fn = getattr(nochi_ui, "get_queue_thumb_photo", None)
             for q_pos, q_it in enumerate(q_items):
-                q_idx = int(q_it.get("index", q_pos))
+                q_idx = int(q_it.get("index", q_pos + offset))
                 q_cur = bool(q_it.get("active"))
                 q_tit = str(q_it.get("title") or "Untitled")
                 q_art = str(q_it.get("artist") or "")
                 q_dur = float(q_it.get("duration_sec") or 0.0)
+                q_thumb_url = str(q_it.get("thumbnail") or "")
+                row_h_inner = 38
+                row_bg = p["btn"] if q_cur else p["inner"]
+                self._draw_rrect(
+                    ox + pad + 8, qy, ox + W - pad - 8, qy + row_h_inner, 10,
+                    p["card"], row_bg, "", tags=page_tag,
+                )
                 if q_cur:
-                    self._draw_rrect(
-                        ox + pad + 8, qy, ox + W - pad - 8, qy + 22, 5,
-                        p["card"], p["inner"], p["accent"], tags=page_tag,
+                    c.create_line(
+                        ox + pad + 11, qy + 7, ox + pad + 11, qy + row_h_inner - 7,
+                        fill="#4ade80", width=3, capstyle=tk.ROUND, **kw,
+                    )
+                tx = ox + pad + (17 if q_cur else 14)
+                ty = qy + (row_h_inner - thumb_h) / 2.0
+                if q_thumb_url:
+                    self._fetch_queue_thumb_async(q_thumb_url)
+                t_bytes = self._queue_thumb_bytes.get(q_thumb_url) if q_thumb_url else None
+                t_ph = None
+                if callable(thumb_fn):
+                    try:
+                        t_ph = thumb_fn(t_bytes, q_thumb_url or f"q_{q_pos}", thumb_w, thumb_h, 7, row_bg, p["card"])
+                    except Exception:
+                        t_ph = None
+                if t_ph is not None:
+                    self._photo_refs.append(t_ph)
+                    c.create_image(tx, ty, image=t_ph, anchor="nw", **kw)
+                else:
+                    self._draw_rrect(tx, ty, tx + thumb_w, ty + thumb_h, 7, row_bg, p["card"], "", tags=page_tag)
+
+                text_x = tx + thumb_w + 9
+                q_dstr = "PLAY" if q_cur else (self._fmt_mmss(q_dur) if q_dur > 0.0 else "")
+                dur_font = self._f_mono(7)
+                dur_w = self._measure_text(dur_font, q_dstr) + 8 if q_dstr else 0
+                text_max_w = max(56, (ox + W - pad - 14 - dur_w) - text_x)
+                c.create_text(
+                    text_x, qy + (12 if q_art else 19),
+                    text=self._truncate_text(q_tit, self._f_ui(8, "bold"), text_max_w),
+                    fill=p["text"], font=self._f_ui(8, "bold"), anchor="w", **kw,
+                )
+                if q_art:
+                    c.create_text(
+                        text_x, qy + 26,
+                        text=self._truncate_text(q_art, self._f_ui(7, "normal"), text_max_w),
+                        fill=p["muted"], font=self._f_ui(7, "normal"), anchor="w", **kw,
                     )
                 c.create_text(
-                    ox + pad + 14, qy + 11, text=f"#{q_pos + 1}",
-                    fill=p["accent"] if q_cur else p["muted"], font=self._f_mono(7), anchor="w", **kw,
-                )
-                q_line = f"{q_tit} - {q_art}" if q_art else q_tit
-                c.create_text(
-                    ox + pad + 34, qy + 11,
-                    text=self._truncate_text(q_line, self._f_ui(8), max(60, (W - 2 * pad) - 86)),
-                    fill=p["text"] if q_cur else p["muted"], font=self._f_ui(8), anchor="w", **kw,
-                )
-                q_dstr = self._fmt_mmss(q_dur) if q_dur > 0.0 else "--:--"
-                c.create_text(
-                    ox + W - pad - 14, qy + 11, text=q_dstr,
-                    fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
+                    ox + W - pad - 14, qy + row_h_inner / 2.0, text=q_dstr,
+                    fill="#4ade80" if q_cur else p["muted"], font=dur_font, anchor="e", **kw,
                 )
                 if register_hb:
                     self._hb(
-                        ox + pad + 8, qy, ox + W - pad - 8, qy + 22,
-                        lambda idx2=q_idx: self._media_action("play_queue_index", idx2),
+                        ox + pad + 8, qy, ox + W - pad - 8, qy + row_h_inner,
+                        lambda idx2=q_idx, url=q_it.get("url", ""), title=q_tit:
+                            self._media_action("play_queue_index", idx2, client_id, url, title),
                     )
                 qy += q_row_h
+            if max_offset:
+                for glyph, step, x, enabled in (
+                    ("up", -1, ox + pad + 8, offset > 0),
+                    ("down", 1, ox + W - pad - 42, offset < max_offset),
+                ):
+                    if enabled:
+                        self._draw_btn(
+                            x, qy, x + 34, qy + 24, "",
+                            lambda direction=step: self._scroll_media_list(direction, page=True),
+                            glyph=glyph, r=9, parent_bg=p["card"],
+                            tags=page_tag, register_hb=register_hb,
+                        )
             y += q_h + 10
-        else:
-            br_h = 52
-            self._draw_rrect(ox + pad, y, ox + W - pad, y + br_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
-            br_lbl = "UP NEXT (BRIDGE READY)" if md.get("bridge_connected") else "UP NEXT (BRIDGE OFF)"
-            c.create_text(ox + pad + 10, y + 13, text=br_lbl, fill=p["muted"], font=self._f_ui(8), anchor="w", **kw)
-            self._draw_btn(
-                ox + W - pad - 92, y + 4, ox + W - pad - 8, y + 22,
-                "Setup Bridge", self._open_bridge_install_guide,
-                r=4, font=self._f_ui(7), parent_bg=p["card"], muted=True,
-                tags=page_tag, register_hb=register_hb,
-            )
-            c.create_text(
-                ox + pad + 10, y + 36,
-                text="Load browser_bridge for SoundCloud/YT queue + timeline",
-                fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
-            )
-            y += br_h + 6
-
-            recent = (md.get("recent_tracks") or [])[:4]
+        elif recent := (md.get("recent_tracks") or [])[:4]:
             rec_row_h = 24
-            rec_h = 26 + max(1, len(recent)) * rec_row_h + 6
+            rec_h = 26 + len(recent) * rec_row_h + 6
             self._draw_rrect(ox + pad, y, ox + W - pad, y + rec_h, _DWM_PANEL_R, p["bg"], p["card"], p["border"], tags=page_tag)
             c.create_text(
                 ox + pad + 10, y + 13,
                 text=f"RECENTLY PLAYED ({len(recent)})",
                 fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
             )
-            c.create_text(
-                ox + W - pad - 10, y + 13,
-                text="SESSION LOG",
-                fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
-            )
             ry = y + 25
-            if recent:
-                for r_idx, tr in enumerate(recent):
-                    r_tit = str(tr.get("title") or "Untitled")
-                    r_art = str(tr.get("artist") or tr.get("app_name") or "")
-                    r_tm = str(tr.get("time") or "")
-                    line_txt = f"{r_tit} - {r_art}" if r_art else r_tit
-                    c.create_text(
-                        ox + pad + 12, ry + 10,
-                        text=self._truncate_text(line_txt, self._f_ui(8), max(60, (W - 2 * pad) - 62)),
-                        fill=p["text"] if r_idx == 0 else p["muted"], font=self._f_ui(8), anchor="w", **kw,
-                    )
-                    if r_tm:
-                        c.create_text(
-                            ox + W - pad - 10, ry + 10,
-                            text=r_tm, fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
-                        )
-                    ry += rec_row_h
-            else:
+            for r_idx, tr in enumerate(recent):
+                r_tit = str(tr.get("title") or "Untitled")
+                r_art = str(tr.get("artist") or tr.get("app_name") or "")
+                r_tm = str(tr.get("time") or "")
+                line_txt = f"{r_tit} - {r_art}" if r_art else r_tit
                 c.create_text(
-                    ox + pad + 10, ry + 9,
-                    text="Tracks played in this session appear here",
-                    fill=p["muted"], font=self._f_ui(8), anchor="w", **kw,
+                    ox + pad + 12, ry + 10,
+                    text=self._truncate_text(line_txt, self._f_ui(8), max(60, (W - 2 * pad) - 62)),
+                    fill=p["text"] if r_idx == 0 else p["muted"], font=self._f_ui(8), anchor="w", **kw,
                 )
+                if r_tm:
+                    c.create_text(
+                        ox + W - pad - 10, ry + 10,
+                        text=r_tm, fill=p["muted"], font=self._f_mono(7), anchor="e", **kw,
+                    )
+                ry += rec_row_h
             y += rec_h + 10
         return y
 
@@ -4808,7 +5014,7 @@ class NochiApp:
             ox + W - pad - 58, y + 4, ox + W - pad - 8, y + 22,
             "..." if self._batt_ui_busy else "SCAN",
             lambda: self._trigger_batt_poll(force=True, reason="manual"),
-            r=4, font=self._f_ui(7), parent_bg=p["card"], tags=page_tag, register_hb=register_hb,
+            r=9, font=self._f_ui(7), parent_bg=p["card"], tags=page_tag, register_hb=register_hb,
         )
 
         if devs:
@@ -4836,13 +5042,13 @@ class NochiApp:
                 chg = bool(d.get("charging"))
                 tr = str(d.get("transport") or "")
                 if chg or (lv is not None and lv >= 100):
-                    fg, out_c = "#4ade80", p["border"]
+                    fg, out_c = "#4ade80", ""
                 elif lv is not None and lv <= 15:
                     fg, out_c = p["err"], p["err"]
                 elif lv is not None and lv <= 25:
                     fg, out_c = p["warn"], p["warn"]
                 else:
-                    fg, out_c = p["accent"], p["border"]
+                    fg, out_c = p["accent"], ""
                 self._draw_rrect(dx1, dy1, dx2, dy2, 7, p["card"], p["inner"], out_c, tags=page_tag)
                 rcy = (dy1 + dy2) / 2
                 d_name = str(d.get("name") or d.get("full_name") or "DEV")
@@ -5032,7 +5238,7 @@ class NochiApp:
                 ox + W - pad - 54, y + 4, ox + W - pad - 8, y + 22,
                 "..." if self._quota_busy else "SYNC",
                 lambda: self._refresh_quota_async(manual=True),
-                r=4, font=self._f_ui(7), parent_bg=p["card"], tags=page_tag, register_hb=register_hb,
+                r=9, font=self._f_ui(7), parent_bg=p["card"], tags=page_tag, register_hb=register_hb,
             )
             status_txt = self._quota_notice if (self._quota_notice and now_m < self._quota_notice_until) else self._quota_time_str
             status_col = p["accent"] if (self._quota_notice and now_m < self._quota_notice_until) else p["muted"]
@@ -5153,7 +5359,7 @@ class NochiApp:
                     self.pass_len = l
                     self._gen_pass_and_copy()
                 self._draw_btn(bx4, y + 4, bx4 + 28, y + 20, str(ln), _set_len,
-                               active=(self.pass_len == ln), r=4, font=self._f_mono(7), parent_bg=p["card"],
+                               active=(self.pass_len == ln), r=8, font=self._f_mono(7), parent_bg=p["card"],
                                tags=page_tag, register_hb=register_hb)
                 bx4 += 32
 
@@ -5165,12 +5371,12 @@ class NochiApp:
             py1, py2 = y + 26, y + 52
             gen_w = 60
             px1, px2 = ox + pad + 8, ox + W - pad - gen_w - 14
-            self._draw_rrect(px1, py1, px2, py2, 6, p["card"], p["inner"], p["border"], tags=page_tag)
+            self._draw_rrect(px1, py1, px2, py2, 10, p["card"], p["inner"], "", tags=page_tag)
             c.create_text((px1 + px2) / 2, (py1 + py2) / 2, text=self.current_pass or "---",
                           fill=p["text"], font=self._f_mono(11), anchor="center", **kw)
 
             def _copy_pass():
-                self._copy_to_clipboard(self.current_pass, sensitive=True)
+                self._copy_to_clipboard(self.current_pass, sensitive=False)
                 self._copy_status = f"COPIED {time.strftime('%H:%M:%S')}"
                 self._copy_until  = time.monotonic() + 3.0
                 self._render()
@@ -5178,7 +5384,7 @@ class NochiApp:
             if register_hb:
                 self._hb(px1, py1, px2, py2, _copy_pass)
             self._draw_btn(ox + W - pad - gen_w - 8, py1, ox + W - pad - 8, py2, "GEN", self._gen_pass_and_copy,
-                           active=True, r=6, font=self._f_ui(9), parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
+                           active=True, r=12, font=self._f_ui(9), parent_bg=p["card"], tags=page_tag, register_hb=register_hb)
 
             # 3 horizontal history slots
             hy1, hy2 = y + 58, y + 78
@@ -5188,12 +5394,12 @@ class NochiApp:
                 hx1 = ox + pad + 8 + idx * (hw + h_gap)
                 hx2 = hx1 + hw
                 val = self.pass_history[idx] if idx < len(self.pass_history) else "---"
-                self._draw_rrect(hx1, hy1, hx2, hy2, 5, p["card"], p["inner"], p["border"], tags=page_tag)
+                self._draw_rrect(hx1, hy1, hx2, hy2, 9, p["card"], p["inner"], "", tags=page_tag)
                 c.create_text((hx1 + hx2) / 2, (hy1 + hy2) / 2, text=val,
                               fill=p["muted"], font=self._f_mono(7 if len(val) > 12 else 8), **kw)
                 if val != "---" and register_hb:
                     def _copy_h(hh=val):
-                        self._copy_to_clipboard(hh, sensitive=True)
+                        self._copy_to_clipboard(hh, sensitive=False)
                         self._copy_status = f"COPIED {time.strftime('%H:%M:%S')}"
                         self._copy_until  = time.monotonic() + 3.0
                         self._render()
@@ -5454,6 +5660,7 @@ class NochiApp:
         if wing is None:
             return
         self._engaged = True
+        event.y = wing.canvas.canvasy(event.y)
         self._drag_wing = None
         try:
             wing.win.focus_force()
@@ -5545,6 +5752,7 @@ class NochiApp:
         wing = self._wings.get(side)
         if wing is None:
             return
+        event.y = wing.canvas.canvasy(event.y)
         self._pointer_inside = True
         over = False
         for sbox in (wing.slider_box, wing.vol_slider_box, wing.seek_slider_box):
@@ -5574,6 +5782,8 @@ class NochiApp:
     def _on_wheel(self, event):
         if self._slide_busy:
             return
+        if self.active_tab == "media" and self._on_media_list_wheel(event) == "break":
+            return "break"
         if self.active_tab == "home" and self._quota_max_scroll > 0 and self._quota_vp_box:
             qx1, qy1, qx2, qy2 = self._quota_vp_box
             if qx1 <= event.x <= qx2 and qy1 <= event.y <= qy2:
@@ -5587,6 +5797,49 @@ class NochiApp:
             max(0, self._content_h - self._canvas_h),
         ))
         self._render()
+
+    def _select_media_list(self, kind):
+        self._media_list_kind = kind
+        self._render_media_list()
+
+    def _render_media_list(self):
+        if self._wing_open.get("media"):
+            self._render_wing("media")
+        elif self.active_tab == "media":
+            self._render()
+
+    def _scroll_media_list(self, step, page=False):
+        if not self._media_list_view:
+            return
+        kind, _, _, _, _, rows, max_offset = self._media_list_view
+        old = self._media_list_offsets[kind]
+        offset = max(0, min(max_offset, old + step * (rows if page else 1)))
+        if offset != old:
+            self._media_list_offsets[kind] = offset
+            self._render_media_list()
+            return "break"
+
+    def _on_media_wing_wheel(self, event):
+        location = event.widget.canvasy(event.y)
+        if self._on_media_list_wheel(event, canvas_y=location) == "break":
+            return "break"
+        return self._on_wing_wheel(event)
+
+    @staticmethod
+    def _on_wing_wheel(event):
+        if event.delta:
+            step = max(1, abs(event.delta) // 40)
+            event.widget.yview_scroll(step if event.delta < 0 else -step, "units")
+        return "break"
+
+    def _on_media_list_wheel(self, event, canvas_y=None):
+        if not self._media_list_view or not event.delta:
+            return
+        _, x1, y1, x2, y2, _, _ = self._media_list_view
+        y = event.y if canvas_y is None else canvas_y
+        if x1 <= event.x <= x2 and y1 <= y <= y2:
+            steps = max(1, abs(event.delta) // 120)
+            return self._scroll_media_list(steps if event.delta < 0 else -steps)
 
     def _on_quota_wheel(self, event):
         if self._quota_max_scroll <= 0 or self._quota_total_h <= 0:
@@ -5702,8 +5955,140 @@ class NochiApp:
                         log_line(f"set_app_volume err: {ex}")
                 threading.Thread(target=_apply_av, daemon=True, name="NochiAppVolSet").start()
 
+    @staticmethod
+    def _yarc_bridge_paths():
+        ext_id = "ejjmneamleddhnnjlbimjcenjlgkeoap"
+        ext_ver = "1.0.0_0"
+        appdata = os.environ.get("APPDATA") or ""
+        if not appdata:
+            return
+        for app_folder in ("YARC Work", "YARC Work (dev)"):
+            prof_root = os.path.join(appdata, app_folder, "Profiles")
+            try:
+                with os.scandir(prof_root) as entries:
+                    for profile in entries:
+                        if profile.is_dir(follow_symlinks=False):
+                            yield os.path.join(profile.path, "Extensions", ext_id, ext_ver)
+            except OSError:
+                continue
+
+    def _install_bridge_to_yarc_profiles(self, bridge_dir):
+        """Auto-install browser_bridge into all YARC Work profile Extensions folders."""
+        import shutil
+        if not all(os.path.isfile(os.path.join(bridge_dir, fn)) for fn in _BROWSER_BRIDGE_FILES):
+            return 0
+        installed = 0
+        for dest in self._yarc_bridge_paths():
+            try:
+                os.makedirs(dest, exist_ok=True)
+                for fn in _BROWSER_BRIDGE_FILES:
+                    shutil.copy2(os.path.join(bridge_dir, fn), os.path.join(dest, fn))
+                installed += 1
+            except OSError as ex:
+                log_line(f"yarc bridge install err: {ex}")
+        return installed
+
+    def _install_bridge_to_spicetify(self):
+        """Copy Spicetify nochi_bridge.js and register it in config-xpui.ini (no admin apply)."""
+        src_js = os.path.join(_BUNDLE_DIR, "spicetify_bridge", "nochi_bridge.js")
+        if not os.path.isfile(src_js):
+            src_js = os.path.join(_APP_DIR, "spicetify_bridge", "nochi_bridge.js")
+        if not os.path.isfile(src_js):
+            return False
+        appdata = os.environ.get("APPDATA", "")
+        if not appdata:
+            return False
+        sp_dir = os.path.join(appdata, "spicetify")
+        cfg_ini = os.path.join(sp_dir, "config-xpui.ini")
+        if not os.path.isfile(cfg_ini):
+            return False
+        ext_dir = os.path.join(sp_dir, "Extensions")
+        import shutil
+        try:
+            os.makedirs(ext_dir, exist_ok=True)
+            shutil.copy2(src_js, os.path.join(ext_dir, "nochi_bridge.js"))
+            with open(cfg_ini, "r", encoding="utf-8") as fh:
+                lines = fh.readlines()
+            updated = False
+            out_lines = []
+            for line in lines:
+                stripped = line.lstrip()
+                if stripped.startswith("extensions") and "=" in stripped:
+                    key_part, val_part = line.split("=", 1)
+                    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                    cur_exts = [e.strip() for e in val_part.strip().split("|") if e.strip()]
+                    if "nochi_bridge.js" not in cur_exts:
+                        cur_exts.append("nochi_bridge.js")
+                        line = f"{key_part}= {'|'.join(cur_exts)}{eol}"
+                        updated = True
+                out_lines.append(line)
+            if updated:
+                with open(cfg_ini, "w", encoding="utf-8", newline="") as fh:
+                    fh.writelines(out_lines)
+            return True
+        except OSError as ex:
+            log_line(f"spicetify bridge install err: {ex}")
+            return False
+
+    def _auto_setup_bridge(self):
+        """1-click bridge setup: auto-install into Y-Arc + Spicetify, or open Chromium Extensions."""
+        bridge_dir = os.path.join(_BUNDLE_DIR, "browser_bridge")
+        if not os.path.isdir(bridge_dir):
+            bridge_dir = os.path.join(_APP_DIR, "browser_bridge")
+        self._copy_to_clipboard(bridge_dir, sensitive=False)
+        n_yarc = self._install_bridge_to_yarc_profiles(bridge_dir)
+        has_sp = self._install_bridge_to_spicetify()
+        if n_yarc > 0 or has_sp:
+            if n_yarc > 0 and has_sp:
+                self._bridge_setup_msg = f"Restart Y-Arc ({n_yarc}) + spicetify apply"
+            elif n_yarc > 0:
+                self._bridge_setup_msg = f"Installed to Y-Arc ({n_yarc} profiles) - Restart Y-Arc"
+            else:
+                self._bridge_setup_msg = "Installed to Spicetify - Run spicetify apply"
+            self._bridge_setup_until = time.monotonic() + 14.0
+        else:
+            self._bridge_setup_msg = "Path copied! Click Load Unpacked -> Ctrl+V"
+            self._bridge_setup_until = time.monotonic() + 14.0
+
+            def _launch():
+                opened_ext = False
+                try:
+                    import subprocess
+                    candidates = [
+                        (r"C:\Program Files\imput\Helium\Application\chrome.exe", "chrome://extensions"),
+                        (os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"), "chrome://extensions"),
+                        (r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome://extensions"),
+                        (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "edge://extensions"),
+                        (r"C:\Program Files\Microsoft\Edge\Application\msedge.exe", "edge://extensions"),
+                        (os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"), "brave://extensions"),
+                    ]
+                    for exe, ext_url in candidates:
+                        if os.path.isfile(exe):
+                            subprocess.Popen([exe, ext_url], close_fds=True)
+                            opened_ext = True
+                            break
+                except Exception as ex:
+                    log_line(f"auto_setup_bridge browser err: {ex}")
+                try:
+                    if os.path.isdir(bridge_dir):
+                        os.startfile(bridge_dir)
+                except Exception as ex:
+                    log_line(f"auto_setup_bridge folder err: {ex}")
+                if not opened_ext:
+                    self._open_bridge_install_guide()
+
+            threading.Thread(target=_launch, daemon=True, name="NochiBridgeSetup").start()
+
+        if self._is_open and not self._animating:
+            if self._wing_open.get("cfg"):
+                self._render_wing("cfg")
+            elif self.active_tab == "cfg":
+                self._render()
+
     def _open_bridge_install_guide(self):
-        guide = os.path.join(APP_DIR, "browser_bridge", "INSTALL.md")
+        guide = os.path.join(_BUNDLE_DIR, "browser_bridge", "INSTALL.md")
+        if not os.path.isfile(guide):
+            guide = os.path.join(_APP_DIR, "browser_bridge", "INSTALL.md")
         try:
             if os.path.isfile(guide):
                 os.startfile(guide)

@@ -529,7 +529,7 @@ report("nochi._DEFAULT_HOVER_OPEN is True", hover_def is True)
 # 8.5 Static NOCHI text removed from header
 app_src = open(APP_FILE, "r", encoding="ascii").read()
 report("Header does not render static 'NOCHI'", 'text="NOCHI"' not in app_src)
-report("Header contains network indicator", r"\u2193" in app_src and r"\u2191" in app_src)
+report("Header contains network indicator", '("download", dn_s)' in app_src and '("upload", up_s)' in app_src)
 
 # 8.6 4-Clock Quota labels exist in app source
 report("4-Clock Quota has AGY-W", '"AGY-W"' in app_src)
@@ -3356,7 +3356,7 @@ try:
                         "email": _fake_email_837,
                         "rate_limit": {
                             "limit_reached": True,
-                            "primary_window": {"used_percent": 100, "reset_after_seconds": 600},
+                            "primary_window": {"used_percent": 25, "reset_after_seconds": 660},
                             "secondary_window": {"used_percent": 100, "reset_after_seconds": 86400},
                         },
                     })
@@ -3392,7 +3392,8 @@ try:
 
         _mode_837["case"] = "limit_reached"
         _q_lim = _mon.fetch_codex_quota(_acc_cdx_837, timeout=3.0)
-        if not (_q_lim.get("cdx_w") == 0.0 and _q_lim.get("cdx_5h") == 0.0):
+        if not (_q_lim.get("cdx_w") == 0.0 and _q_lim.get("cdx_5h") == 0.0
+                and _q_lim.get("cdx_5h_rst") == "11m"):
             _issues_837.append(f"limit_reached_bad: {_q_lim}")
 
         _mode_837["case"] = "http_err"
@@ -3673,6 +3674,12 @@ def _verify_starter_pool():
     assert qr_proj["gem_5h"] == 0.0 and qr_proj["gem_5h_rst"] == "", qr_proj
 
     starters = [fetch(payload, slot) for slot in (3, 4)]
+    starter_with_phantom_claude = deepcopy(payload)
+    starter_with_phantom_claude["quotaSummary"]["groups"][1]["buckets"][0]["resetTime"] = reset
+    projected_weekly = {"groups": [{"buckets": [weekly]}]}
+    qr_stub = fetch(starter_with_phantom_claude, 5, project_daily=projected_weekly)
+    assert qr_stub["weekly_only"] and not qr_stub["has_claude"] and not qr_stub["has_5h"], qr_stub
+    assert fetch(starter_with_phantom_claude, 5)["weekly_only"]
     for qr in starters:
         assert qr["weekly_only"] is True and qr["has_5h"] is False and qr["has_claude"] is False, qr
         assert (qr["gem_w"], qr["gem_rst"]) == (1.0, "6d23h"), qr
@@ -3686,6 +3693,9 @@ def _verify_starter_pool():
         assert qr["has_claude"] is True and qr["weekly_only"] is False, qr
     for evidence in ({"remainingFraction": 0.98}, {"resetTime": reset}):
         with_evidence = deepcopy(payload)
+        with_evidence["quotaSummary"]["groups"][0]["buckets"].append(
+            {"bucketId": "gemini-5h", "remainingFraction": 1.0}
+        )
         with_evidence["quotaSummary"]["groups"][1]["buckets"][0].update(evidence)
         qr = fetch(with_evidence, 1)
         assert qr["has_claude"] is True and qr["weekly_only"] is False, qr
@@ -4016,14 +4026,19 @@ def _verify_claude_empty_and_ring_thresholds():
     assert mod.NochiApp._quota_ring_style(0.45, pal) == (45, pal["track"], pal["accent"], pal["text"])
     assert mod.NochiApp._quota_ring_style(1.0, pal) == (100, pal["track"], "#4ade80", pal["text"])
 
-    # 2) BEST score treats cl_5h as 0 when cl_w is 0
+    # 2) BEST score treats cl_5h as 0 when cl_w is 0, and gem_5h as 0 when gem_w is 0
     cards = [
         {"provider": "antigravity", "has_5h": True, "has_claude": True, "gem_w": 0.5, "gem_5h": 0.5, "cl_w": 0.0, "cl_5h": 1.0},
         {"provider": "antigravity", "has_5h": True, "has_claude": True, "gem_w": 0.5, "gem_5h": 0.5, "cl_w": 0.1, "cl_5h": 0.1},
     ]
     assert mod.NochiApp._best_quota_index(cards) == 1
+    gem_empty_cards = [
+        {"provider": "antigravity", "has_5h": True, "has_claude": True, "gem_w": 0.0, "gem_5h": 1.0, "cl_w": 0.5, "cl_5h": 0.5},
+        {"provider": "antigravity", "has_5h": True, "has_claude": True, "gem_w": 0.1, "gem_5h": 0.1, "cl_w": 0.5, "cl_5h": 0.5},
+    ]
+    assert mod.NochiApp._best_quota_index(gem_empty_cards) == 1
 
-    # 3) fetch_account_quota zeros cl_5h when cl_w == 0
+    # 3) fetch_account_quota zeros cl_5h when cl_w == 0, and zeros gem_5h when gem_w == 0
     acc = {"provider": "antigravity", "label": "agy1", "short_label": "agy1", "path": "fake", "email": "a@b.c"}
     agy_payload = json.dumps({
         "groups": [{
@@ -4035,17 +4050,34 @@ def _verify_claude_empty_and_ring_thresholds():
             ]
         }]
     }).encode("utf-8")
+    agy_gem_empty_payload = json.dumps({
+        "groups": [{
+            "buckets": [
+                {"bucketId": "gemini-weekly", "remainingFraction": 0.0, "resetTime": "2099-01-01T00:00:00Z"},
+                {"bucketId": "gemini-5h", "remainingFraction": 1.0, "resetTime": "2099-01-01T00:00:00Z"},
+                {"bucketId": "3p-weekly", "remainingFraction": 0.5, "resetTime": "2099-01-01T00:00:00Z"},
+                {"bucketId": "3p-5h", "remainingFraction": 0.8, "resetTime": "2099-01-01T00:00:00Z"},
+            ]
+        }]
+    }).encode("utf-8")
 
     class _AgyResp:
+        def __init__(self, body): self._body = body
         def __enter__(self): return self
         def __exit__(self, *a): return False
-        def read(self, n=-1): return agy_payload
+        def read(self, n=-1): return self._body
 
     with patch.object(_mon, "_get_valid_token_from_file", return_value=("tok", "a@b.c", "")), \
-         patch.object(_mon.urllib.request, "urlopen", return_value=_AgyResp()), \
+         patch.object(_mon.urllib.request, "urlopen", return_value=_AgyResp(agy_payload)), \
          patch.object(_mon, "_fetch_daily_cloudcode_quota", return_value=None):
         res = _mon.fetch_account_quota(acc)
         assert res["cl_w"] == 0.0 and res["cl_5h"] == 0.0
+
+    with patch.object(_mon, "_get_valid_token_from_file", return_value=("tok", "a@b.c", "")), \
+         patch.object(_mon.urllib.request, "urlopen", return_value=_AgyResp(agy_gem_empty_payload)), \
+         patch.object(_mon, "_fetch_daily_cloudcode_quota", return_value=None):
+        res_g = _mon.fetch_account_quota(acc)
+        assert res_g["gem_w"] == 0.0 and res_g["gem_5h"] == 0.0 and res_g["cl_w"] == 0.5 and res_g["cl_5h"] == 0.8
 
     # 4) fetch_claude_quota zeros cl_5h when seven_day is 100% used
     payload = json.dumps({
@@ -4063,7 +4095,7 @@ def _verify_claude_empty_and_ring_thresholds():
         cres = _mon.fetch_claude_quota({"provider": "claudeagent", "path": "fake", "label": "Claude", "short_label": "Claude"})
         assert cres["cl_w"] == 0.0 and cres["cl_5h"] == 0.0
 
-    # 5) UI renders CLD-D as 0 in red when cl_w == 0 even if raw card still had cl_5h == 1.0
+    # 5) UI renders CLD-D and AGY-D as 0 in red when their weekly bucket == 0
     app = mod.NochiApp(toggle_evt=None)
     try:
         app._canvas_w = 560
@@ -4083,6 +4115,31 @@ def _verify_claude_empty_and_ring_thresholds():
             and app.canvas.itemcget(i, "fill") == app.pal["err"]
         ]
         assert len(red_zeros) == 2, f"expected 2 red '0' items (CLD-W & CLD-D), got {len(red_zeros)}"
+
+        app.quota_results = [{
+            "provider": "antigravity", "short_label": "agy1", "email": "a@b.c",
+            "has_5h": True, "has_claude": True,
+            "gem_w": 0.0, "gem_rst": "2d22h",
+            "gem_5h": 1.0, "gem_5h_rst": "4h59m",
+            "cl_w": 0.0, "cl_rst": "1d16h",
+            "cl_5h": 1.0, "cl_5h_rst": "4h59m",
+        }]
+        app._render()
+        red_zeros_all = [
+            i for i in app.canvas.find_all()
+            if app.canvas.type(i) == "text"
+            and app.canvas.itemcget(i, "text") == "0"
+            and app.canvas.itemcget(i, "fill") == app.pal["err"]
+        ]
+        assert len(red_zeros_all) == 4, f"expected 4 red '0' items (AGY-W/D & CLD-W/D), got {len(red_zeros_all)}"
+
+        app.quota_results[0]["has_5h"] = False
+        app._render()
+        labels = {
+            app.canvas.itemcget(i, "text") for i in app.canvas.find_all()
+            if app.canvas.type(i) == "text"
+        }
+        assert {"AGY-W", "CLD-W", "CLD-D"} <= labels and "AGY-D" not in labels
     finally:
         app._quit()
 
@@ -4824,7 +4881,7 @@ def _verify_method_a_3tab_and_multimedia():
                 for i in cfg_wing.canvas.find_all()
                 if cfg_wing.canvas.type(i) == "text"
             ]
-            assert "SETTINGS" in cfg_w_texts and "MODULES" in cfg_w_texts and "<" in cfg_w_texts, cfg_w_texts
+            assert "SETTINGS" in cfg_w_texts and "MODULES" in cfg_w_texts and "<" not in cfg_w_texts, cfg_w_texts
             home_still_texts = _all_texts()
             assert "CPU" in home_still_texts and "RAM" in home_still_texts, home_still_texts
 
@@ -4861,16 +4918,15 @@ def _verify_method_a_3tab_and_multimedia():
                 if med_wing.canvas.type(i) == "text"
             ]
             assert "NOW PLAYING" in med_w_texts, med_w_texts
-            assert any(t.startswith("ACTIVE SOURCES") for t in med_w_texts), med_w_texts
-            assert any(t.startswith("RECENTLY PLAYED") for t in med_w_texts), med_w_texts
-            assert med_wing.height >= app._canvas_h and cfg_wing.height >= app._canvas_h, (
+            assert not any(t.startswith(("ACTIVE SOURCES", "RECENTLY PLAYED")) for t in med_w_texts), med_w_texts
+            assert med_wing.height < app._canvas_h <= cfg_wing.height, (
                 med_wing.height, cfg_wing.height, app._canvas_h
             )
             for _hname in ("_on_wing_click", "_on_wing_drag", "_on_wing_release", "_on_wing_motion"):
                 assert callable(getattr(app, _hname, None)), f"missing {_hname}"
-            assert "PLAYING" in med_w_texts and ">" in med_w_texts, med_w_texts
+            assert "PLAYING" in med_w_texts and ">" not in med_w_texts, med_w_texts
             assert any("Midnight City" in t for t in med_w_texts), med_w_texts
-            assert any("(1/2)" in t for t in med_w_texts), med_w_texts
+            assert not any("(1/2)" in t for t in med_w_texts), med_w_texts
             assert med_wing.seek_slider_box is not None
 
             # Auto-dismiss safe zone includes both wings AND the 10px bridge gaps
@@ -4954,30 +5010,28 @@ def _verify_method_a_3tab_and_multimedia():
             hdr_ovals = [i for i in app.canvas.find_withtag("hdr") if app.canvas.type(i) == "oval"]
             assert hdr_ovals == [], hdr_ovals
 
-            # (b) Option C symmetric header: MEDIA flush left, CFG flush right, no < > or PIN on header
+            # (b) Header renders the same Material Symbols on both wings and on network speeds.
             app.show_media = True
             app.sys_data = {"cpu": 18.0, "ram": 42.0, "disk": 55.0, "dn": 12_500_000.0, "up": 4_200_000.0}
             for w_chk in (500, 560, 760):
                 app.panel_w = app._canvas_w = w_chk
-                app._render()
+                with patch.object(app, "_draw_media_glyph", wraps=app._draw_media_glyph) as glyph_spy:
+                    app._render()
                 hdr_txt_items = [
                     (app.canvas.itemcget(i, "text"), app.canvas.bbox(i), app.canvas.coords(i))
                     for i in app.canvas.find_withtag("hdr")
                     if app.canvas.type(i) == "text"
                 ]
-                med_lbl_exp = "MED" if w_chk <= 530 else "MEDIA"
-                med_items = [it for it in hdr_txt_items if it[0] == med_lbl_exp]
-                net_items = [it for it in hdr_txt_items if it[0].startswith("\u2193")]
-                cfg_hdr_items = [it for it in hdr_txt_items if it[0] == "CFG"]
-                assert len(med_items) == 1 and len(cfg_hdr_items) == 1, (w_chk, hdr_txt_items)
-                assert len(net_items) == 1, (w_chk, hdr_txt_items)
-                assert not any(it[0] in ("<", ">", "PIN") for it in hdr_txt_items), (w_chk, hdr_txt_items)
+                hdr_icons = {call.args[0]: call.args[2] for call in glyph_spy.call_args_list if call.args[-1] == "hdr"}
+                assert {"music_note", "settings", "up", "download", "upload"} <= set(hdr_icons), hdr_icons
+                speeds = {mod.fmt_speed(app.sys_data[key]) for key in ("dn", "up")}
+                net_items = [it for it in hdr_txt_items if it[0] in speeds]
+                assert len(net_items) == 2, (w_chk, hdr_txt_items)
                 pill_x1 = w_chk // 2 - 32
                 pill_x2 = pill_x1 + 64
-                net_bb = net_items[0][1]
-                cfg_bb = cfg_hdr_items[0][1]
-                assert net_bb[2] <= pill_x1 - 2, (w_chk, net_bb, pill_x1, net_items[0][0])
-                assert pill_x2 < cfg_bb[0], (w_chk, pill_x2, cfg_bb)
+                assert all(it[1][2] <= pill_x1 - 2 for it in net_items), (w_chk, net_items)
+                assert hdr_icons["music_note"] < hdr_icons["download"] < pill_x1
+                assert pill_x2 < hdr_icons["up"] < hdr_icons["settings"]
             app.panel_w = app._canvas_w = 560
 
             # (c) _on_header_nav(-1 / +1) toggles Left MEDIA & Right CFG wings
@@ -5035,24 +5089,16 @@ def _verify_method_a_3tab_and_multimedia():
                 app._on_escape()
                 assert col_spy.call_count == 1
 
-            # Toggle show_media hides/shows MEDIA / MED header button
-            app.show_media = True
-            app.panel_w = app._canvas_w = 560
-            app._render()
-            assert "MEDIA" in _all_texts(), _all_texts()
-            app.panel_w = app._canvas_w = 500
-            app._render()
-            assert "MED" in _all_texts(), _all_texts()
-
-            app.show_media = False
-            app.panel_w = app._canvas_w = 560
-            app._render()
-            t_off_560 = _all_texts()
-            assert "MEDIA" not in t_off_560 and "MED" not in t_off_560, t_off_560
-            app.panel_w = app._canvas_w = 500
-            app._render()
-            t_off_500 = _all_texts()
-            assert "MEDIA" not in t_off_500 and "MED" not in t_off_500, t_off_500
+            # The media module gates its icon on both header widths.
+            for enabled in (True, False):
+                app.show_media = enabled
+                for width in (560, 500):
+                    app.panel_w = app._canvas_w = width
+                    with patch.object(app, "_draw_media_glyph", wraps=app._draw_media_glyph) as glyph_spy:
+                        app._render()
+                    media_visible = any(call.args[0] == "music_note" and call.args[-1] == "hdr"
+                                        for call in glyph_spy.call_args_list)
+                    assert media_visible is enabled, (width, enabled, glyph_spy.call_args_list)
             app._switch_tab("media", animate=False)
             assert app.active_tab == "home", app.active_tab
 
@@ -5084,6 +5130,410 @@ try:
     report("8.42 Dynamic Island + Pop-Out Spring Morph + Multimedia + < > Cycle Buttons", True)
 except Exception as e:
     report("8.42 Dynamic Island + Pop-Out Spring Morph + Multimedia + < > Cycle Buttons", False, repr(e))
+
+
+def _verify_opencode_quota():
+    import io as _io_843
+    import json as _json_843
+    import os as _os_843
+    import shutil as _shutil_843
+    import sqlite3 as _sql_843
+    import tempfile as _tmp_843
+    import time as _time_843
+    import urllib.error as _uerr_843
+
+    class _FakeResp843:
+        def __init__(self, payload, status=200):
+            self._b = _json_843.dumps(payload).encode("utf-8")
+            self.status = status
+
+        def read(self, n=-1):
+            return self._b if n < 0 else self._b[:n]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    _tmpd = _tmp_843.mkdtemp(prefix="nochi_oc_843_")
+    _orig_oc_db = _mon.OPENCODE_DB_FILE
+    _orig_slots = _mon.SLOTS_FILE
+    _orig_vault = _mon.VAULT_DIR
+    _orig_t3 = _mon.T3_PROVIDERS_DIR
+    _orig_cdx = _mon.CODEX_AUTH_FILE
+    _orig_open = _mon.urllib.request.urlopen
+    try:
+        _db_path = _os_843.path.join(_tmpd, "opencode.db")
+        _conn = _sql_843.connect(_db_path)
+        _conn.execute(
+            "CREATE TABLE credential (id TEXT, integration_id TEXT, label TEXT, value TEXT, active INTEGER, time_updated INTEGER)"
+        )
+        _conn.execute(
+            "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, time_created INTEGER, data TEXT)"
+        )
+        _now_ms = int(_time_843.time() * 1000)
+        _cred_val = _json_843.dumps({
+            "type": "oauth",
+            "access": "st_test_843",
+            "refresh": "rt_test_843",
+            "expires": _now_ms + 3600000,
+            "metadata": {
+                "server": "https://opencode.ai/console",
+                "orgID": "org_test_843",
+                "email": "oc843@example.com",
+            },
+        })
+        _conn.execute(
+            "INSERT INTO credential VALUES (?, ?, ?, ?, ?, ?)",
+            ("cred_843", "opencode", "oc843@example.com", _cred_val, 1, _now_ms),
+        )
+        _conn.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+            ("m1", "s1", "assistant", _now_ms - 120000, _json_843.dumps({
+                "cost": 0,
+                "finish": "stop",
+                "tokens": {"input": 100000, "output": 1500, "reasoning": 500, "cache": {"read": 20000, "write": 0}},
+            })),
+        )
+        _conn.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+            ("m2", "s1", "assistant", _now_ms - 3 * 86400 * 1000, _json_843.dumps({
+                "cost": 0,
+                "finish": "stop",
+                "tokens": {"input": 50000, "output": 500, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            })),
+        )
+        _conn.commit()
+        _conn.close()
+
+        _mon.OPENCODE_DB_FILE = _db_path
+        _mon.SLOTS_FILE = _os_843.path.join(_tmpd, "missing_slots.json")
+        _mon.VAULT_DIR = _os_843.path.join(_tmpd, "missing_vault")
+        _mon.T3_PROVIDERS_DIR = _os_843.path.join(_tmpd, "missing_t3")
+        _mon.CODEX_AUTH_FILE = _os_843.path.join(_tmpd, "missing_codex.json")
+        _mon._SLOTS_STAT_CACHE.clear()
+        _mon._T3_SETTINGS_CACHE.clear()
+
+        _accs = _mon.discover_all_accounts()
+        assert len(_accs) == 1 and _accs[0]["provider"] == "opencode", _accs
+        assert _accs[0]["email"] == "oc843@example.com", _accs
+
+        # check_accounts_changed must stay False after a new session_message write (stable cred_sig)
+        _mon.check_accounts_changed()
+        _conn2 = _sql_843.connect(_db_path)
+        _conn2.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+            ("m3", "s1", "assistant", _now_ms - 10000, _json_843.dumps({
+                "cost": 0,
+                "finish": "stop",
+                "tokens": {"input": 10000, "output": 500, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            })),
+        )
+        _conn2.commit()
+        _conn2.close()
+        assert _mon.check_accounts_changed() is False, "session write should not flip check_accounts_changed"
+
+        _mode = {"case": "free"}
+
+        def _fake_open(req, timeout=6.0):
+            url = getattr(req, "full_url", str(req))
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            assert "opencode" in hdrs.get("user-agent", "").lower(), hdrs
+            c = _mode["case"]
+            if "zen/go/v1/usage" in url:
+                if c == "go":
+                    return _FakeResp843({
+                        "usage": {
+                            "rolling": {"status": "ok", "percent": 25, "resetsAt": _now_ms + 7200000},
+                            "weekly": {"status": "ok", "percent": 10, "resetsAt": _now_ms + 3 * 86400000},
+                            "monthly": {"status": "ok", "percent": 5, "resetsAt": _now_ms + 15 * 86400000},
+                        }
+                    })
+                if c == "unauth":
+                    raise _uerr_843.HTTPError(url, 401, "Unauthorized", {}, _io_843.BytesIO(b"{}"))
+                body = _json_843.dumps({
+                    "type": "error",
+                    "error": {"type": "EntitlementError", "message": "No Go"},
+                }).encode("utf-8")
+                raise _uerr_843.HTTPError(url, 403, "Forbidden", {}, _io_843.BytesIO(body))
+            if "current-budgets" in url:
+                if c == "budget":
+                    return _FakeResp843([
+                        {"ruleID": "r1", "limitDollars": 20.0, "spentDollars": 5.0, "resetsAt": _now_ms + 86400000}
+                    ])
+                if c == "unauth":
+                    raise _uerr_843.HTTPError(url, 401, "Unauthorized", {}, _io_843.BytesIO(b"{}"))
+                return _FakeResp843([])
+            raise RuntimeError("unexpected url: " + url)
+
+        _mon.urllib.request.urlopen = _fake_open
+
+        # 1. Free plan
+        _q_free = _mon.fetch_account_quota(_accs[0], timeout=3.0)
+        assert _q_free.get("oc_mode") == "free" and _q_free.get("oc_limited") is False, _q_free
+        assert _q_free.get("oc_24h_steps") == 2 and _q_free.get("oc_7d_steps") == 3, _q_free
+        assert _q_free.get("oc_24h_tokens") == 132500 and _q_free.get("oc_7d_tokens") == 183000, _q_free
+
+        # 2. Go plan
+        _mode["case"] = "go"
+        _q_go = _mon.fetch_account_quota(_accs[0], timeout=3.0)
+        assert _q_go.get("oc_mode") == "go", _q_go
+        assert abs(_q_go.get("oc_5h", -1) - 0.75) < 1e-6 and abs(_q_go.get("oc_w", -1) - 0.90) < 1e-6, _q_go
+
+        # 3. Budget plan
+        _mode["case"] = "budget"
+        _q_bud = _mon.fetch_account_quota(_accs[0], timeout=3.0)
+        assert _q_bud.get("oc_mode") == "budget" and abs(_q_bud.get("oc_bud", -1) - 0.75) < 1e-6, _q_bud
+
+        # 4. Unauthorized
+        _mode["case"] = "unauth"
+        _q_401 = _mon.fetch_account_quota(_accs[0], timeout=3.0)
+        assert "401" in str(_q_401.get("error", "")), _q_401
+
+        # 5. Free plan rate-limit detection from local DB
+        _conn3 = _sql_843.connect(_db_path)
+        _conn3.execute(
+            "INSERT INTO session_message VALUES (?, ?, ?, ?, ?)",
+            ("m4", "s1", "assistant", _now_ms - 1000, _json_843.dumps({
+                "error": {"name": "FreeUsageLimitError", "message": "429 rate limit exceeded"},
+            })),
+        )
+        _conn3.commit()
+        _conn3.close()
+        _mode["case"] = "free"
+        _q_lim = _mon.fetch_account_quota(_accs[0], timeout=3.0)
+        assert _q_lim.get("oc_mode") == "free" and _q_lim.get("oc_limited") is True, _q_lim
+
+        # 6. UI logo + card render (Free OK, Free LIM, Go)
+        _mod_843 = _load_app_module_headless("_agy_app_test_843")
+        _app = _mod_843.NochiApp(toggle_evt=None)
+        try:
+            _logo_oc = _nui.get_opencode_logo_photo(14, "#0c0c10")
+            assert _logo_oc is not None and _logo_oc.width() == 14 and _logo_oc.height() == 14
+            _app._is_open = True
+            _app.show_quota = "on"
+            _app.quota_results = [
+                dict(_q_free, short_label="OC"),
+                dict(_q_lim, short_label="OC-LIM"),
+                dict(_q_go, short_label="OC-GO"),
+            ]
+            _app.panel_w = _app._canvas_w = 560
+            _app._render()
+            _txts = [
+                _cv.itemcget(it, "text")
+                for _cv in (_app.canvas, _app._q_canvas)
+                for it in _cv.find_all()
+                if _cv.type(it) == "text"
+            ]
+            assert "OC-24H" in _txts and "OC-7D" in _txts and "FREE" in _txts, _txts
+            assert "LIMIT" in _txts and "GO" in _txts and "OC-5H" in _txts, _txts
+        finally:
+            _app._quit()
+    finally:
+        _mon.urllib.request.urlopen = _orig_open
+        _mon.OPENCODE_DB_FILE = _orig_oc_db
+        _mon.SLOTS_FILE = _orig_slots
+        _mon.VAULT_DIR = _orig_vault
+        _mon.T3_PROVIDERS_DIR = _orig_t3
+        _mon.CODEX_AUTH_FILE = _orig_cdx
+        _mon._SLOTS_STAT_CACHE.clear()
+        _mon._T3_SETTINGS_CACHE.clear()
+        _shutil_843.rmtree(_tmpd, ignore_errors=True)
+
+
+try:
+    _verify_opencode_quota()
+    report("8.43 OpenCode quota (Free + Go + Budget + rate-limit + UI render)", True)
+except Exception as e:
+    report("8.43 OpenCode quota (Free + Go + Budget + rate-limit + UI render)", False, repr(e))
+
+
+def _verify_compound_pass_and_clipboard_history():
+    import re
+    from unittest.mock import patch
+    import nochi_monitors as _mon
+    mod = _load_app_module_headless("_agy_app_test_844")
+
+    pat = re.compile(r"^[a-z]{6,}[0-9]{2}[@#$!%&*]$")
+    for target_len in (12, 16, 20):
+        samples = [_mon.gen_proton_pass(target_len) for _ in range(40)]
+        assert len(set(samples)) >= 35, "low uniqueness for len=%d" % target_len
+        for pw in samples:
+            assert len(pw) == target_len, (target_len, pw)
+            assert pat.match(pw), "unexpected compound format: %r" % pw
+            assert all(ord(ch) < 128 for ch in pw), pw
+
+    app = mod.NochiApp(toggle_evt=None)
+    try:
+        with patch.object(app, "_copy_to_clipboard") as copy_spy:
+            app._gen_pass_and_copy()
+            copy_spy.assert_called_once()
+            args, kwargs = copy_spy.call_args
+            assert pat.match(args[0]), args
+            assert kwargs.get("sensitive", False) is False, kwargs
+
+        with patch.object(mod, "_win32_copy_sensitive_text") as sens_spy, \
+             patch.object(app.root, "clipboard_clear") as clr_spy, \
+             patch.object(app.root, "clipboard_append") as add_spy, \
+             patch.object(app.root, "update"):
+            app._copy_to_clipboard("bridgeway12#", sensitive=False)
+            sens_spy.assert_not_called()
+            clr_spy.assert_called_once()
+            add_spy.assert_called_once_with("bridgeway12#")
+            assert app._clip_secret_digest is None
+    finally:
+        app._quit()
+
+
+try:
+    _verify_compound_pass_and_clipboard_history()
+    report("8.44 Compound-word PASS generator & Win+V clipboard history", True)
+except Exception as e:
+    report("8.44 Compound-word PASS generator & Win+V clipboard history", False, repr(e))
+
+
+def _verify_media_play_and_audio_wave():
+    import nochi_ui as _nui
+    mod = _load_app_module_headless("_agy_app_test_845")
+
+    h0 = _nui._calc_media_eq_heights(0)
+    h6 = _nui._calc_media_eq_heights(6)
+    assert len(h0) == 5 and all(3 <= v <= 13 for v in h0), h0
+    assert h0 != h6, (h0, h6)
+    eq_img, eq_w = _nui._draw_media_eq_layer(28, 14, 4, 3, "#4ade80")
+    assert eq_w == 14 and eq_img.size == (14, 28), (eq_w, eq_img.size)
+
+    app = mod.NochiApp(toggle_evt=None)
+    try:
+        app.show_media = True
+        app._is_open = True
+        app.pinned = True
+        app._active_mon = {"monitor": (0, 0, 1920, 1080), "work": (0, 0, 1920, 1040)}
+        app._media_data = {
+            "has_media": True,
+            "status": "playing",
+            "title": "Midnight City",
+            "artist": "M83",
+            "album": "Hurry Up",
+            "app_name": "Spotify",
+            "position_sec": 74.0,
+            "duration_sec": 243.0,
+            "can_seek": True,
+            "session_count": 2,
+            "session_index": 0,
+            "session_items": [
+                {"index": 0, "app_name": "Spotify", "status": "playing", "title": "Midnight City", "active": True},
+                {"index": 1, "app_name": "YouTube", "status": "paused", "title": "Lo-fi", "active": False},
+            ],
+        }
+        app._set_wing_open("media", True, animate=False)
+        wing = app._wings["media"]
+        # Pure timeline mode: no fake wave items in NOW PLAYING
+        assert len(wing.canvas.find_withtag("media_wave")) == 0
+
+        # Regression: Auto Setup button hitbox must work without NameError on _APP_DIR
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        transport = [hb for hb in wing.hitboxes if hb[3] - hb[1] == 44]
+        assert [x2 - x1 for x1, _, x2, _, _ in transport] == [44, 52, 44]
+        with patch.object(app, "_media_action") as transport_spy:
+            for x1, y1, x2, y2, _ in transport:
+                app._on_wing_click("media", SimpleNamespace(x=(x1 + x2) / 2, y=(y1 + y2) / 2))
+            assert [entry.args for entry in transport_spy.call_args_list] == [
+                ("prev_track",), ("play_pause",), ("next_track",),
+            ]
+        assert not any(getattr(hb[4], "__name__", "") == "_auto_setup_bridge" for hb in wing.hitboxes)
+        app._set_wing_open("cfg", True, animate=False)
+        cfg = app._wings["cfg"]
+
+        def canvas_texts(target):
+            return {target.itemcget(it, "text") for it in target.find_all() if target.type(it) == "text"}
+
+        with patch.object(app, "_yarc_bridge_paths", return_value=()):
+            app._render_wing("cfg", max_h=320)
+        cfg.win.update_idletasks()
+        assert {"ACTIVE SOURCES", "Browser Bridge - No signal", "YouTube: Lo-fi"} <= canvas_texts(cfg.canvas)
+        app._on_wing_wheel(SimpleNamespace(widget=cfg.canvas, delta=-960))
+        assert cfg.canvas.canvasy(0) > 0, (cfg.canvas.winfo_height(), cfg.canvas.cget("scrollregion"))
+        with patch.object(app, "_media_action") as choose_spy:
+            row = next(it for it in cfg.canvas.find_all() if cfg.canvas.type(it) == "text"
+                       and cfg.canvas.itemcget(it, "text") == "YouTube: Lo-fi")
+            x, y = cfg.canvas.coords(row)
+            app._on_wing_click("cfg", SimpleNamespace(x=x, y=y - cfg.canvas.canvasy(0)))
+            choose_spy.assert_called_once_with("select_session", 1)
+
+        with patch.object(app, "_yarc_bridge_paths", return_value=[os.path.join(mod._APP_DIR, "browser_bridge")]):
+            app._render_wing("cfg")
+            assert "Browser Bridge - Installed in Y-Arc" in canvas_texts(cfg.canvas)
+        auto_hbs = [
+            hb for hb in cfg.hitboxes
+            if getattr(hb[4], "__name__", "") == "_auto_setup_bridge"
+        ]
+        assert len(auto_hbs) == 1, "Auto Setup hitbox missing"
+        hx1, hy1, hx2, hy2, _ = auto_hbs[0]
+        with patch.object(app, "_copy_to_clipboard") as clip_spy, \
+             patch.object(app, "_install_bridge_to_yarc_profiles", return_value=3) as yarc_spy, \
+             patch.object(mod.threading, "Thread"):
+            app._on_wing_click("cfg", SimpleNamespace(x=(hx1 + hx2) / 2, y=(hy1 + hy2) / 2 - cfg.canvas.canvasy(0)))
+            clip_spy.assert_called_once()
+            yarc_spy.assert_called_once()
+            assert clip_spy.call_args.args[0].endswith("browser_bridge"), clip_spy.call_args
+            assert "Y-Arc" in app._bridge_setup_msg, app._bridge_setup_msg
+            assert any("Restart Y-Arc" in label for label in canvas_texts(cfg.canvas))
+
+        # Verify smoothed-out UP NEXT / SUGGESTIONS with thumbnails
+        app._media_queue.put(dict(app._media_data, bridge_connected=True))
+        app._poll_command_queue()
+        assert "Browser Bridge - Connected" in canvas_texts(cfg.canvas)
+        app._media_queue.put(dict(app._media_data, bridge_update_required=True))
+        app._poll_command_queue()
+        assert "Browser Bridge - Reload required" in canvas_texts(cfg.canvas)
+        assert "ACTIVE SOURCES" not in canvas_texts(wing.canvas)
+        app._media_data["bridge_source"] = "youtube"
+        app._media_data["queue"] = [
+            {"index": 0, "title": "Playlist Track", "duration_sec": 310.0},
+        ]
+        app._media_data["suggestions"] = [
+            {"index": i + 1, "title": f"Suggested Video {i:02}", "duration_sec": 240.0}
+            for i in range(12)
+        ]
+        app._media_data["bridge_client_id"] = "youtube-tab"
+        app._render_wing("media")
+
+        def wing_texts():
+            return canvas_texts(wing.canvas)
+
+        assert {"Playlist Track", "UP NEXT - YOUTUBE", "Suggested"} <= wing_texts()
+        app._select_media_list("suggestions")
+        assert {"SUGGESTED - YOUTUBE", "Suggested Video 00", "04:00"} <= wing_texts(), wing_texts()
+        assert "Playlist Track" not in wing_texts() and "Suggested Video 11" not in wing_texts()
+        _, x1, y1, _, _, _, max_offset = app._media_list_view
+        event = SimpleNamespace(x=x1 + 10, y=y1 + 80, delta=-120)
+        assert app._on_media_list_wheel(event) == "break"
+        assert "Suggested Video 00" not in wing_texts()
+        app._render_wing("media")
+        assert app._media_list_offsets["suggestions"] == 1
+        app._scroll_media_list(max_offset, page=True)
+        assert "Suggested Video 11" in wing_texts()
+        with patch.object(app, "_media_action") as play_spy:
+            last_row = next(it for it in wing.canvas.find_all() if wing.canvas.type(it) == "text"
+                            and wing.canvas.itemcget(it, "text") == "Suggested Video 11")
+            x, y = wing.canvas.coords(last_row)
+            app._on_wing_click("media", SimpleNamespace(x=x, y=y))
+            play_spy.assert_called_once_with("play_queue_index", 12, "youtube-tab", "", "Suggested Video 11")
+        app._select_media_list("queue")
+        assert "Playlist Track" in wing_texts()
+        app._hide_all_wings_immediate()
+    finally:
+        app._quit()
+
+
+try:
+    _verify_media_play_and_audio_wave()
+    report("8.45 Media Play window polish & 5-bar + live audio wave visualizer", True)
+except Exception as e:
+    report("8.45 Media Play window polish & 5-bar + live audio wave visualizer", False, repr(e))
 
 
 # ---------------------------------------------------------------------------

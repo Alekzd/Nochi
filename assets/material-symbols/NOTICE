@@ -1,0 +1,6 @@
+Material Symbols Rounded by Google LLC.
+Source: https://github.com/google/material-design-icons/tree/master/symbols/web
+License: Apache License, Version 2.0. See LICENSE in this directory.
+
+Nochi rasterized the original 24 px SVGs into 4x PNG opacity masks.
+The masks are tinted at runtime to match the player theme.

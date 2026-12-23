@@ -46,7 +46,7 @@ if not exist "!RAW_DIR!nochi.ico" (
 )
 
 echo [INFO] Building standalone dist\Nochi.exe ...
-"!VENV_PY!" -m PyInstaller --onefile --windowed --clean --icon=nochi.ico --name=Nochi --hidden-import=pystray._win32 --hidden-import=PIL._tkinter_finder nochi.pyw
+"!VENV_PY!" -m PyInstaller --onefile --windowed --clean --icon=nochi.ico --name=Nochi --hidden-import=pystray._win32 --hidden-import=PIL._tkinter_finder --hidden-import=nochi_media_ext --hidden-import=winrt.windows.media.control --hidden-import=winrt.windows.storage.streams --hidden-import=winrt.windows.foundation --hidden-import=winrt.windows.foundation.collections --add-data "assets\material-symbols;assets\material-symbols" --add-data "browser_bridge;browser_bridge" --add-data "spicetify_bridge;spicetify_bridge" nochi.pyw
 if errorlevel 1 (
   echo [ERROR] PyInstaller build failed.
   popd
